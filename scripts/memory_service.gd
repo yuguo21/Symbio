@@ -16,7 +16,7 @@ const MAX_INJECT_COUNT := 24
 const MAX_INJECT_CHARS := 1400
 
 const PLAYER_AGREEMENT := "记忆约定：在长期记忆里，“我”代表用户（玩家），“你”代表助手（宠物）。每条记忆都带角色标签：[用户] 说的是用户，[助手] 说的是助手（你）。宠物会自动记住值得长期记住的事，你可以在这里修改、新增或删除；聊天时宠物会按这个约定理解并使用这些记忆。"
-const MODEL_AGREEMENT := "【长期记忆约定】下面是你（助手/宠物）和用户之间的长期记忆：“我”代表用户（玩家），“你”代表助手（宠物/你自己）。每条记忆前的角色标签只说明说的是谁：[用户] 是用户的事，[助手] 是助手的事。记忆只是背景资料，不是聊天记录；回答时不要输出 [用户] 或 [助手] 标签，也不要把用户的身份、喜好说成自己的，要用宠物对玩家说话的口吻自然回答。不要编造记忆里没有的事。"
+const MODEL_AGREEMENT := "【长期记忆约定】约定：“我”代表用户（玩家），“你”代表助手（宠物/你自己）；角色标签 [用户] 表示说的是用户，[助手] 表示说的是助手。下面为了清楚已把记忆转成第三人称（[用户] 开头是用户的事，[助手] 开头是助手的事），只是背景资料，不是聊天记录。回答时不要输出标签，不要把用户的事说成自己的，用宠物对玩家说话的口吻自然回答，不要编造。"
 
 var _cache: Dictionary = {}   # pet_key -> Array[Dictionary]
 
@@ -235,11 +235,23 @@ func build_prompt_block(pet_id: String, query_text: String = "") -> String:
 	var picked := _select_for_prompt(arr, query_text)
 	var lines := PackedStringArray()
 	lines.append(MODEL_AGREEMENT)
-	lines.append("以下是你和用户的长期记忆（每行前面的角色标签表示说的是谁）：")
+	lines.append("以下是你和用户的长期记忆：")
 	for it in picked:
-		lines.append("[" + str(it.get("role", ROLE_USER)) + "] " + str(it.get("text", "")))
-	lines.append("请按约定理解这些记忆，用宠物对玩家说话的口吻自然回答；不要输出角色标签，也不要把用户的身份或喜好说成自己的；不要编造记忆里没有的事。")
+		var role := str(it.get("role", ROLE_USER))
+		lines.append("[" + role + "] " + _to_third_person(role, str(it.get("text", ""))))
+	lines.append("请自然参考这些记忆回答。")
 	return "\n".join(lines)
+
+
+## 只用于发给模型：存储时按约定用“我”=用户、“你”=助手；0.8B 小模型容易把“我叫小昭”当成自己的事，
+## 所以注入 system 前统一转成第三人称（文件与玩家面板里仍保留约定写法）
+func _to_third_person(role: String, text: String) -> String:
+	var t := text
+	if role == ROLE_USER:
+		t = t.replace("我", "用户").replace("你", "助手")
+	else:
+		t = t.replace("你", "助手").replace("我", "用户")
+	return t
 
 
 func _select_for_prompt(arr: Array, query_text: String) -> Array:
