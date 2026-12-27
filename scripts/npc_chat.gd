@@ -68,6 +68,13 @@ const TTS_CHUNK_CHARS := 900
 var _tts_chunks: PackedStringArray = PackedStringArray()
 var _tts_playing := false
 var _tts_silent_sec := 0.0
+# 长期记忆自动抽取：每轮宠物回复完成后，用同一个 0.8B 模型在后台整理本轮记忆
+const MEM_EXTRACT_MAX_TOKENS := 320
+const MEM_SCROLL_H := 150.0
+var _mem_extracting := false
+var _mem_extract_buf := ""
+var _mem_extract_round: Dictionary = {}
+var _mem_queue: Array = []
 var _pending_idx := -1       # 当前正在生成的那一轮在 _log 里的下标（-1 表示没有）
 var _last_stream_save_ms := 0
 var _last_stream_scroll_ms := 0
@@ -80,6 +87,17 @@ var _persona_title: Label
 var _persona_edit: TextEdit
 var _persona_hint: Label
 var _persona_open := false
+
+# 长期记忆面板（每只宠物各一份；玩家可新增/修改/删除）
+var _mem_btn: Button
+var _mem_panel: PanelContainer
+var _mem_title: Label
+var _mem_scroll: ScrollContainer
+var _mem_list: VBoxContainer
+var _mem_add_role: OptionButton
+var _mem_add_edit: LineEdit
+var _mem_open := false
+var _mem_focus_edit: LineEdit = null
 
 var _enabled := false
 var _greeted := false
@@ -135,6 +153,7 @@ func set_enabled(on: bool) -> void:
 	if not on:
 		_close_log_panel()
 		_close_persona_panel()
+		_close_memory_panel()
 		_tts_stop()
 		if _edit != null and _edit.has_focus():
 			_edit.release_focus()
@@ -156,6 +175,7 @@ func set_enabled(on: bool) -> void:
 func _on_pet_changed() -> void:
 	_close_log_panel()
 	_close_persona_panel()
+	_close_memory_panel()
 	_tts_stop()
 	var on := _want_enabled()
 	set_enabled(on)
@@ -166,7 +186,12 @@ func _exit_tree() -> void:
 	_tts_stop()
 	LlmService.typing = false
 	_abort_pending_round()
-	if _ai_active:
+	_mem_queue.clear()
+	var was_extracting := _mem_extracting
+	_mem_extracting = false
+	_mem_extract_round = {}
+	_mem_extract_buf = ""
+	if _ai_active or was_extracting:
 		_ai_active = false
 		LlmService.cancel()
 
@@ -211,6 +236,14 @@ func _build_input_row() -> void:
 	_persona_btn.pressed.connect(_on_persona_pressed)
 	_input_row.add_child(_persona_btn)
 
+	_mem_btn = _make_small_btn("记忆", "查看或修改这只宠物的长期记忆", 46.0)
+	_mem_btn.add_theme_font_size_override("font_size", 14)
+	_mem_btn.add_theme_stylebox_override("normal", _sb(Color(0.08, 0.12, 0.17, 0.84), Color(0.28, 0.38, 0.50, 0.90), 8.0, 4.0))
+	_mem_btn.add_theme_stylebox_override("hover", _sb(Color(0.12, 0.20, 0.28, 0.94), Color(0.45, 0.68, 0.92, 0.95), 8.0, 4.0))
+	_mem_btn.add_theme_stylebox_override("pressed", _sb(Color(0.16, 0.30, 0.44, 0.96), Color(0.62, 0.86, 1.0), 8.0, 4.0))
+	_mem_btn.pressed.connect(_on_memory_pressed)
+	_input_row.add_child(_mem_btn)
+
 	_log_btn = Button.new()
 	_log_btn.text = "记录"
 	_log_btn.tooltip_text = "看看你和宠物都说了什么"
@@ -245,6 +278,7 @@ func _build_input_row() -> void:
 
 	_build_log_panel()
 	_build_persona_panel()
+	_build_memory_panel()
 
 func _build_persona_panel() -> void:
 	_persona_panel = PanelContainer.new()
@@ -322,6 +356,253 @@ func _build_persona_panel() -> void:
 	var save_btn := _make_small_btn("保存", "保存这只宠物的人设", 68.0)
 	save_btn.pressed.connect(_on_persona_save_pressed)
 	row.add_child(save_btn)
+
+# ---------- 长期记忆面板：查看约定 + 新增 / 修改 / 删除记忆 ----------
+
+func _build_memory_panel() -> void:
+	_mem_panel = PanelContainer.new()
+	_mem_panel.visible = false
+	_mem_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.05, 0.07, 0.10, 0.95)
+	sb.border_color = Color(0.30, 0.44, 0.60, 0.90)
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(12)
+	sb.content_margin_left = 12.0
+	sb.content_margin_right = 12.0
+	sb.content_margin_top = 10.0
+	sb.content_margin_bottom = 10.0
+	_mem_panel.add_theme_stylebox_override("panel", sb)
+	add_child(_mem_panel)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 6)
+	_mem_panel.add_child(vb)
+
+	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 6)
+	vb.add_child(head)
+	_mem_title = Label.new()
+	_mem_title.text = "长期记忆"
+	_mem_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mem_title.clip_text = true
+	_mem_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_mem_title.add_theme_font_override("font", font)
+	_mem_title.add_theme_font_size_override("font_size", 15)
+	_mem_title.add_theme_color_override("font_color", Color(0.62, 0.84, 1.0))
+	head.add_child(_mem_title)
+	var close_btn := _make_small_btn("关闭", "", 48.0)
+	close_btn.pressed.connect(_on_memory_close_pressed)
+	head.add_child(close_btn)
+
+	# 约定写给玩家看：我代表用户，你代表助手；每条记忆带角色标签
+	var agreement := Label.new()
+	agreement.text = MemoryService.PLAYER_AGREEMENT
+	agreement.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	agreement.add_theme_font_override("font", font)
+	agreement.add_theme_font_size_override("font_size", 11)
+	agreement.add_theme_color_override("font_color", Color(0.72, 0.82, 0.92))
+	vb.add_child(agreement)
+
+	var add_row := HBoxContainer.new()
+	add_row.add_theme_constant_override("separation", 6)
+	vb.add_child(add_row)
+	_mem_add_role = _make_role_option(MemoryService.ROLE_USER)
+	add_row.add_child(_mem_add_role)
+	_mem_add_edit = LineEdit.new()
+	_mem_add_edit.placeholder_text = "手动新增一条，例如：我喜欢下雨天"
+	_mem_add_edit.max_length = MemoryService.MAX_TEXT_CHARS
+	_mem_add_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mem_add_edit.custom_minimum_size = Vector2(90.0, BTN_H)
+	_style_line_edit(_mem_add_edit, 13)
+	_mem_add_edit.focus_entered.connect(_on_memory_field_focus.bind(_mem_add_edit))
+	_mem_add_edit.focus_exited.connect(_on_memory_field_blur.bind(_mem_add_edit))
+	_mem_add_edit.text_submitted.connect(func(_t): _on_memory_add_pressed())
+	add_row.add_child(_mem_add_edit)
+	var add_btn := _make_small_btn("新增", "把这条记忆加入当前宠物", 50.0)
+	add_btn.pressed.connect(_on_memory_add_pressed)
+	add_row.add_child(add_btn)
+
+	_mem_scroll = ScrollContainer.new()
+	_mem_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mem_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_mem_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_mem_scroll.custom_minimum_size = Vector2(240.0, MEM_SCROLL_H)
+	vb.add_child(_mem_scroll)
+
+	_mem_list = VBoxContainer.new()
+	_mem_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mem_list.add_theme_constant_override("separation", 4)
+	_mem_scroll.add_child(_mem_list)
+
+func _make_role_option(role: String) -> OptionButton:
+	var opt := OptionButton.new()
+	opt.focus_mode = Control.FOCUS_NONE
+	opt.custom_minimum_size = Vector2(68.0, BTN_H)
+	opt.clip_text = true
+	opt.fit_to_longest_item = false
+	opt.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	opt.add_theme_font_override("font", font)
+	opt.add_theme_font_size_override("font_size", 12)
+	opt.add_theme_stylebox_override("normal", _sb(Color(0.08, 0.12, 0.17, 0.84), Color(0.28, 0.38, 0.50, 0.90), 6.0, 6.0))
+	opt.add_theme_stylebox_override("hover", _sb(Color(0.12, 0.20, 0.28, 0.94), Color(0.45, 0.68, 0.92, 0.95), 6.0, 6.0))
+	opt.add_theme_stylebox_override("pressed", _sb(Color(0.16, 0.30, 0.44, 0.96), Color(0.62, 0.86, 1.0), 8.0, 6.0))
+	opt.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	opt.add_theme_color_override("font_color", Color(0.90, 0.96, 1.0))
+	opt.add_item(MemoryService.ROLE_USER)
+	opt.add_item(MemoryService.ROLE_ASSISTANT)
+	opt.select(1 if role == MemoryService.ROLE_ASSISTANT else 0)
+	return opt
+
+func _style_line_edit(le: LineEdit, fs: int) -> void:
+	le.focus_mode = Control.FOCUS_ALL
+	le.mouse_default_cursor_shape = Control.CURSOR_IBEAM
+	le.add_theme_font_override("font", font)
+	le.add_theme_font_size_override("font_size", fs)
+	le.add_theme_color_override("font_color", Color(0.92, 0.95, 1.0))
+	le.add_theme_color_override("font_placeholder_color", Color(0.55, 0.63, 0.74, 0.95))
+	le.add_theme_color_override("caret_color", Color(0.62, 0.84, 1.0))
+	le.add_theme_stylebox_override("normal", _sb(Color(0.06, 0.075, 0.10, 0.90), Color(0.24, 0.30, 0.38, 0.90), 8.0, 4.0))
+	le.add_theme_stylebox_override("focus", _sb(Color(0.07, 0.09, 0.125, 0.95), Color(0.42, 0.72, 0.96, 0.95), 8.0, 4.0))
+
+func _scroll_mem_to_bottom() -> void:
+	if _mem_scroll == null or not is_inside_tree():
+		return
+	await get_tree().process_frame
+	if _mem_scroll != null and is_instance_valid(_mem_scroll):
+		var bar := _mem_scroll.get_v_scroll_bar()
+		if bar != null:
+			_mem_scroll.scroll_vertical = int(bar.max_value)
+
+func _refresh_memory_panel(scroll_bottom: bool = false) -> void:
+	if _mem_list == null or _mem_panel == null:
+		return
+	var pid := str(PetService.pet_id)
+	if _mem_title != null:
+		_mem_title.text = ("长期记忆 · " + _persona_pet_name(pid)) if pid != "" else "长期记忆"
+	if _mem_focus_edit != null and is_instance_valid(_mem_focus_edit):
+		_mem_focus_edit.release_focus()
+	if _mem_add_edit != null and _mem_add_edit.has_focus():
+		_mem_add_edit.release_focus()
+	_mem_focus_edit = null
+	for c in _mem_list.get_children():
+		_mem_list.remove_child(c)
+		c.queue_free()
+	var arr: Array = MemoryService.get_memories(pid)
+	if arr.is_empty():
+		var empty := Label.new()
+		empty.text = "还没有记忆。和宠物聊天后，它会自动整理值得记住的事；你也可以在上面手动新增。"
+		empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		empty.add_theme_font_override("font", font)
+		empty.add_theme_font_size_override("font_size", 12)
+		empty.add_theme_color_override("font_color", Color(0.60, 0.68, 0.78))
+		_mem_list.add_child(empty)
+	else:
+		for it in arr:
+			_mem_list.add_child(_make_memory_row(it))
+	if scroll_bottom:
+		_scroll_mem_to_bottom()
+
+func _make_memory_row(item: Dictionary) -> HBoxContainer:
+	var id := int(item.get("id", 0))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 5)
+	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var role_opt := _make_role_option(str(item.get("role", MemoryService.ROLE_USER)))
+	row.add_child(role_opt)
+	var le := LineEdit.new()
+	le.text = str(item.get("text", ""))
+	le.max_length = MemoryService.MAX_TEXT_CHARS
+	le.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	le.custom_minimum_size = Vector2(110.0, BTN_H)
+	_style_line_edit(le, 13)
+	le.focus_entered.connect(_on_memory_field_focus.bind(le))
+	le.focus_exited.connect(_on_memory_field_blur.bind(le))
+	row.add_child(le)
+	var save_btn := _make_small_btn("保存", "保存这条记忆的修改", 46.0)
+	save_btn.pressed.connect(_on_memory_save_pressed.bind(id, role_opt, le))
+	row.add_child(save_btn)
+	var del_btn := _make_small_btn("删除", "删除这条记忆", 46.0)
+	del_btn.pressed.connect(_on_memory_delete_pressed.bind(id))
+	row.add_child(del_btn)
+	return row
+
+func _on_memory_pressed() -> void:
+	if _mem_open:
+		_close_memory_panel()
+		return
+	_close_log_panel()
+	_close_persona_panel()
+	if _edit != null:
+		_edit.release_focus()
+	LlmService.typing = false
+	DisplayServer.virtual_keyboard_hide()
+	_mem_open = true
+	if _mem_panel != null:
+		_mem_panel.visible = true
+	_refresh_memory_panel(true)
+
+func _close_memory_panel() -> void:
+	_mem_open = false
+	if _mem_focus_edit != null and is_instance_valid(_mem_focus_edit):
+		_mem_focus_edit.release_focus()
+	_mem_focus_edit = null
+	if _mem_panel != null:
+		_mem_panel.visible = false
+
+func _on_memory_close_pressed() -> void:
+	_close_memory_panel()
+
+func _on_memory_field_focus(le: LineEdit) -> void:
+	_mem_focus_edit = le
+	if _enabled:
+		LlmService.typing = true
+
+func _on_memory_field_blur(le: LineEdit) -> void:
+	if _mem_focus_edit == le:
+		_mem_focus_edit = null
+	if (_edit == null or not _edit.has_focus()) and (_persona_edit == null or not _persona_edit.has_focus()) and _mem_focus_edit == null:
+		LlmService.typing = false
+
+func _on_memory_add_pressed() -> void:
+	var pid := str(PetService.pet_id)
+	if pid == "" or _mem_add_edit == null or _mem_add_role == null:
+		return
+	var text := _mem_add_edit.text.strip_edges()
+	if text == "":
+		return
+	var role := _mem_add_role.get_item_text(_mem_add_role.selected)
+	var item := MemoryService.add_memory(pid, role, text, "player")
+	if not item.is_empty():
+		_mem_add_edit.clear()
+		_mem_add_edit.placeholder_text = "手动新增一条，例如：我喜欢下雨天"
+		_refresh_memory_panel(true)
+	else:
+		_mem_add_edit.placeholder_text = "这条记忆已经记过了"
+
+func _on_memory_save_pressed(id: int, role_opt: OptionButton, le: LineEdit) -> void:
+	var pid := str(PetService.pet_id)
+	if pid == "" or role_opt == null or le == null:
+		return
+	var text := le.text.strip_edges()
+	if text == "":
+		return
+	var role := role_opt.get_item_text(role_opt.selected)
+	if _mem_focus_edit == le:
+		_mem_focus_edit = null
+	le.release_focus()
+	if MemoryService.update_memory(pid, id, role, text):
+		_refresh_memory_panel(false)
+
+func _on_memory_delete_pressed(id: int) -> void:
+	var pid := str(PetService.pet_id)
+	if pid == "":
+		return
+	if _mem_focus_edit != null and is_instance_valid(_mem_focus_edit):
+		_mem_focus_edit.release_focus()
+	_mem_focus_edit = null
+	if MemoryService.delete_memory(pid, id):
+		_refresh_memory_panel(false)
 
 func _build_log_panel() -> void:
 	_log_panel = PanelContainer.new()
@@ -458,6 +739,9 @@ func _process(dt: float) -> void:
 		return
 	_layout_row()
 	_tick_tts_queue(dt)
+	# 记忆抽取排队：模型空闲时再出发（例如上一轮环境低语/短句刚结束）
+	if not _mem_extracting and not _ai_active and not _mem_queue.is_empty() and not LlmService.is_busy():
+		_maybe_start_memory_extraction()
 	# 生成过程中每 0.4 秒把正在流出来的半句落一次盘，应用被系统杀掉也不丢
 	if _pending_idx >= 0 and _pending_idx < _log.size():
 		var item: Dictionary = _log[_pending_idx]
@@ -517,6 +801,18 @@ func _layout_row() -> void:
 		_persona_panel.custom_minimum_size = Vector2(pw, 0.0)
 		_persona_panel.size = Vector2(pw, ph)
 		_persona_panel.position = Vector2(x, maxf(8.0, y - ph - 8.0))
+	# 长期记忆面板：同样贴着输入行上方、同宽；约定/新增行保留最小高度，列表占剩余空间
+	if _mem_panel != null and _mem_open:
+		var pw := w
+		var avail := maxf(170.0, y - 16.0)
+		var ew := maxf(200.0, pw - 24.0)
+		_mem_scroll.custom_minimum_size = Vector2(ew, 80.0)
+		var min_h := _mem_panel.get_combined_minimum_size().y
+		var ph := minf(avail, maxf(min_h + 110.0, size.y * 0.62))
+		_mem_scroll.custom_minimum_size = Vector2(ew, maxf(80.0, ph - (min_h - 80.0)))
+		_mem_panel.custom_minimum_size = Vector2(pw, 0.0)
+		_mem_panel.size = Vector2(pw, ph)
+		_mem_panel.position = Vector2(x, maxf(8.0, y - ph - 8.0))
 
 ## 给 touch_pad / control_bar 判断触点是否落在输入框/发送按钮/聊天记录面板上
 func blocks(pos: Vector2) -> bool:
@@ -525,6 +821,8 @@ func blocks(pos: Vector2) -> bool:
 	if _log_panel != null and _log_open and _log_panel.get_global_rect().has_point(pos):
 		return true
 	if _persona_panel != null and _persona_open and _persona_panel.get_global_rect().has_point(pos):
+		return true
+	if _mem_panel != null and _mem_open and _mem_panel.get_global_rect().has_point(pos):
 		return true
 	return _input_row.get_global_rect().grow(4.0).has_point(pos)
 
@@ -545,6 +843,10 @@ func _input(event: InputEvent) -> void:
 			_close_persona_panel()
 			get_viewport().set_input_as_handled()
 			return
+		if _mem_open:
+			_close_memory_panel()
+			get_viewport().set_input_as_handled()
+			return
 	# 手机端：点输入框以外的地方收起键盘并释放焦点（这一次触摸继续交给摇杆/按钮）
 	if not _enabled or not LlmService.typing:
 		return
@@ -552,11 +854,17 @@ func _input(event: InputEvent) -> void:
 		var in_ui := _input_row != null and _input_row.get_global_rect().grow(6.0).has_point(event.position)
 		if not in_ui and _persona_panel != null and _persona_open and _persona_panel.get_global_rect().has_point(event.position):
 			in_ui = true
+		if not in_ui and _mem_panel != null and _mem_open and _mem_panel.get_global_rect().has_point(event.position):
+			in_ui = true
 		if not in_ui:
 			if _edit != null:
 				_edit.release_focus()
 			if _persona_edit != null:
 				_persona_edit.release_focus()
+			if _mem_focus_edit != null and is_instance_valid(_mem_focus_edit):
+				_mem_focus_edit.release_focus()
+			if _mem_add_edit != null and _mem_add_edit.has_focus():
+				_mem_add_edit.release_focus()
 			LlmService.typing = false
 			DisplayServer.virtual_keyboard_hide()
 	elif event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
@@ -564,6 +872,10 @@ func _input(event: InputEvent) -> void:
 			_edit.release_focus()
 		if _persona_edit != null:
 			_persona_edit.release_focus()
+		if _mem_focus_edit != null and is_instance_valid(_mem_focus_edit):
+			_mem_focus_edit.release_focus()
+		if _mem_add_edit != null and _mem_add_edit.has_focus():
+			_mem_add_edit.release_focus()
 		LlmService.typing = false
 		DisplayServer.virtual_keyboard_hide()
 		get_viewport().set_input_as_handled()
@@ -610,6 +922,8 @@ func _start_generation(model_input: String, original_text: String) -> void:
 	_model_text = model_input
 	_ai_active = true
 	_ai_buf = ""
+	# 玩家发新消息时优先回玩家：把正在后台跑的“记忆整理”这一轮放回队列，稍后再抽
+	_preempt_memory_extraction()
 	_tts_stop()
 	# 先把玩家这一句立刻记进聊天记录并落盘，再开始生成；回复完成后原地补上
 	_begin_log_round()
@@ -631,9 +945,20 @@ func _start_generation(model_input: String, original_text: String) -> void:
 func _build_prompt(user_text: String) -> String:
 	var pet_id := str(PetService.pet_id)
 	var persona := _persona_for(pet_id)
-	var sys := ""
+	# 长期记忆块（约定 + 该宠物的记忆）；没记忆时为空串，不额外加 system
+	var mem_block := MemoryService.build_prompt_block(pet_id, user_text)
+	var sys_text := ""
 	if persona != "":
-		sys = "<|im_start|>system\n" + persona + "<|im_end|>\n"
+		sys_text = persona
+	if mem_block != "":
+		if sys_text != "":
+			sys_text += "\n\n"
+		sys_text += mem_block
+	var sys := ""
+	if sys_text != "":
+		sys = "<|im_start|>system\n" + sys_text + "<|im_end|>\n"
+	if mem_block != "" and "--debug-llm" in OS.get_cmdline_user_args():
+		print("[memory] 注入长期记忆（%s）：%d 字" % [pet_id, mem_block.length()])
 	var prev_assistant := ""
 	var prev_pet := ""
 	if AssistantService.has_reply():
@@ -650,6 +975,10 @@ func _build_prompt(user_text: String) -> String:
 	return sys + ctx + "<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 func _on_chunk(text: String) -> void:
+	# 正在后台整理记忆时，模型的输出归记忆抽取，不能进聊天气泡
+	if _mem_extracting:
+		_mem_extract_buf += text
+		return
 	if not _enabled or not _ai_active or text == "":
 		return
 	_ai_buf += text
@@ -666,7 +995,12 @@ func _on_chunk(text: String) -> void:
 		pet.chat_stream(clean)
 
 func _on_finished(text: String) -> void:
+	# 后台记忆抽取结束（优先于聊天状态判断：抽取可能发生在宠物切走/模块关闭后）
+	if _mem_extracting:
+		_finish_memory_extraction(text if text.strip_edges() != "" else _mem_extract_buf)
+		return
 	if not _enabled or not _ai_active:
+		call_deferred("_maybe_start_memory_extraction")
 		return
 	if text.strip_edges() == "":
 		_ai_active = false
@@ -691,14 +1025,105 @@ func _on_finished(text: String) -> void:
 			pet.chat_finish(final_text)
 		# 朗读开关打开时自动朗读宠物的完整回复（只读 AI 的回复，不读玩家的话）
 		_tts_speak(final_text)
+		# 每条 AI 回复完成后，用同一个 0.8B 模型在后台自动抽取本轮值得长期记住的内容
+		_queue_memory_extraction(_model_text, final_text, pet_id)
 	else:
 		_end_no_reply("回复未通过校验：%s" % final_text)
 
 func _on_failed(reason: String) -> void:
+	if _mem_extracting:
+		_fail_memory_extraction(reason)
+		return
 	if not _enabled or not _ai_active:
+		call_deferred("_maybe_start_memory_extraction")
 		return
 	_ai_active = false
 	_end_no_reply("模型调用失败：%s" % reason)
+
+# ---------- 长期记忆自动抽取：每轮宠物回复后，用同一个 0.8B 模型在后台整理 ----------
+# 抽取和聊天共用单请求的本地模型：聊天优先。玩家发新消息会打断抽取（这一轮放回队列，之后重做）。
+
+func _queue_memory_extraction(user_text: String, assistant_text: String, pet_id: String) -> void:
+	var u := user_text.strip_edges()
+	var a := assistant_text.strip_edges()
+	if pet_id.strip_edges() == "" or u == "" or a == "":
+		return
+	_mem_queue.append({"u": u, "a": a, "pet": pet_id})
+	while _mem_queue.size() > 8:
+		_mem_queue.pop_front()
+	call_deferred("_maybe_start_memory_extraction")
+
+func _maybe_start_memory_extraction() -> void:
+	if _mem_extracting or _ai_active or not _enabled:
+		return
+	if _mem_queue.is_empty():
+		return
+	if LlmService.is_busy():
+		return
+	var round_item: Dictionary = _mem_queue.pop_front()
+	var prompt := MemoryService.build_extraction_prompt(str(round_item.get("u", "")), str(round_item.get("a", "")))
+	if prompt == "":
+		call_deferred("_maybe_start_memory_extraction")
+		return
+	_mem_extracting = true
+	_mem_extract_buf = ""
+	_mem_extract_round = round_item
+	_set_status("宠物在整理记忆…")
+	# 低温度、限制长度：只要短记忆行；start 失败会同步发 failed，由 _fail_memory_extraction 复位
+	var ok: bool = LlmService.start(prompt, MEM_EXTRACT_MAX_TOKENS, 0.15, 0.9, 20, 1.05)
+	if not ok and _mem_extracting:
+		_mem_extracting = false
+		_mem_extract_round = {}
+		_mem_extract_buf = ""
+		_set_status("")
+
+## 玩家发新消息或需要立刻用模型：腾出模型；被中途打断的这一轮重新排到队首，之后再抽
+func _preempt_memory_extraction() -> void:
+	if not _mem_extracting:
+		return
+	if not _mem_extract_round.is_empty():
+		_mem_queue.push_front(_mem_extract_round)
+		while _mem_queue.size() > 8:
+			_mem_queue.pop_back()
+	_mem_extracting = false
+	_mem_extract_buf = ""
+	_mem_extract_round = {}
+	_set_status("")
+
+func _finish_memory_extraction(text: String) -> void:
+	var round_item: Dictionary = _mem_extract_round
+	_mem_extracting = false
+	_mem_extract_buf = ""
+	_mem_extract_round = {}
+	if not _ai_active and _status_hold <= 0.0:
+		_set_status("")
+	var pet_id := str(round_item.get("pet", ""))
+	var entries: Array = MemoryService.parse_extraction_output(text)
+	var added := 0
+	for e in entries:
+		var item: Dictionary = MemoryService.add_memory(pet_id, str(e.get("role", "")), str(e.get("text", "")), "auto")
+		if not item.is_empty():
+			added += 1
+	if "--debug-llm" in OS.get_cmdline_user_args():
+		print("[memory] 抽取完成（%s）：候选 %d 条，新增 %d 条 | 原文：%s" % [pet_id, entries.size(), added, text.strip_edges().substr(0, 200)])
+	else:
+		LlmService._log("记忆抽取完成（%s）：候选 %d 条，新增 %d 条，原文：%s" % [pet_id, entries.size(), added, text.strip_edges().substr(0, 200)])
+	if _mem_open and _mem_focus_edit == null and str(PetService.pet_id) == pet_id:
+		_refresh_memory_panel(false)
+	call_deferred("_maybe_start_memory_extraction")
+
+func _fail_memory_extraction(reason: String) -> void:
+	var round_item: Dictionary = _mem_extract_round
+	var pet_id := str(round_item.get("pet", ""))
+	_mem_extracting = false
+	_mem_extract_buf = ""
+	_mem_extract_round = {}
+	if not _ai_active and _status_hold <= 0.0:
+		_set_status("")
+	LlmService._log("记忆抽取失败（%s）：%s" % [pet_id, reason])
+	if "--debug-llm" in OS.get_cmdline_user_args():
+		print("[memory] 抽取失败（%s）：%s" % [pet_id, reason])
+	call_deferred("_maybe_start_memory_extraction")
 
 ## 模型没给出可用回复时（启动失败 / 推理失败 / 回复未通过校验）：结束等待，不输出本地保底话术；
 ## 这一轮已经记录的玩家原话和已生成的半句保留在聊天记录里，不会整轮消失
@@ -712,6 +1137,7 @@ func _end_no_reply(reason: String) -> void:
 	if pet != null and pet.has_method("cancel_speech"):
 		pet.cancel_speech()
 	_set_status("")
+	call_deferred("_maybe_start_memory_extraction")
 
 ## 回复质量校验：不限语种，只挡复读、模板标记、照抄提示词、连字乱码、残缺标点
 func _is_valid_reply(s: String, user_text: String) -> bool:
@@ -907,6 +1333,7 @@ func _on_persona_pressed() -> void:
 		_close_persona_panel()
 		return
 	_close_log_panel()
+	_close_memory_panel()
 	if _edit != null:
 		_edit.release_focus()
 	LlmService.typing = false
@@ -1153,6 +1580,8 @@ func _on_log_pressed() -> void:
 		_close_log_panel()
 		return
 	# 打开面板时收起键盘，避免挡着列表
+	_close_persona_panel()
+	_close_memory_panel()
 	if _edit != null:
 		_edit.release_focus()
 	LlmService.typing = false

@@ -1,0 +1,368 @@
+extends Node
+## 长期记忆（Autoload：MemoryService）
+## 每只宠物各自一份记忆，存在 user://memories/<pet_id>.json
+## 记忆约定：记忆里的“我”代表用户（玩家），“你”代表助手（宠物）；每条记忆带角色标签 [用户] / [助手]
+## 写入：AI 每轮回复后由同一个本地 0.8B 模型自动抽取，玩家也可以在“记忆”面板里新增、修改、删除
+## 读取：聊天时把约定 + 记忆条目注入 system 提示词；条目多时按关键词重合度 + 时间挑选
+
+signal memories_changed(pet_id: String)
+
+const DIR := "user://memories"
+const ROLE_USER := "用户"
+const ROLE_ASSISTANT := "助手"
+const ROLES := ["用户", "助手"]
+const MAX_TEXT_CHARS := 120
+const MAX_INJECT_COUNT := 24
+const MAX_INJECT_CHARS := 1400
+
+const PLAYER_AGREEMENT := "记忆约定：在长期记忆里，“我”代表用户（玩家），“你”代表助手（宠物）。每条记忆都带角色标签：[用户] 说的是用户，[助手] 说的是助手（你）。宠物会自动记住值得长期记住的事，你可以在这里修改、新增或删除；聊天时宠物会按这个约定理解并使用这些记忆。"
+const MODEL_AGREEMENT := "【长期记忆约定】在记忆里，“我”代表用户（玩家），“你”代表助手（宠物/你自己）。每条记忆前的角色标签说明说的是谁：[用户] 表示说的是用户，[助手] 表示说的是助手。双方都按这个约定理解和修改记忆；请自然地参考记忆来聊天，不要编造记忆里没有的事。"
+
+var _cache: Dictionary = {}   # pet_key -> Array[Dictionary]
+
+
+func _pet_key(pet_id: String) -> String:
+	var out := ""
+	for i in pet_id.length():
+		var c := pet_id.unicode_at(i)
+		if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45:
+			out += char(c)
+	if out == "":
+		out = "pet"
+	return out
+
+
+func _path(pet_id: String) -> String:
+	return DIR + "/" + _pet_key(pet_id) + ".json"
+
+
+func _normalize_role(role: String) -> String:
+	var r := role.strip_edges().to_lower()
+	if r in ["助手", "assistant", "宠物", "你"]:
+		return ROLE_ASSISTANT
+	return ROLE_USER
+
+
+## 清理记忆文本：换行/制表变空格，限制长度
+func clean_text(text: String) -> String:
+	var s := ""
+	for i in text.length():
+		var c := text.unicode_at(i)
+		if c == 9 or c == 10 or c == 13:
+			s += " "
+		elif c >= 32:
+			s += char(c)
+	s = s.strip_edges()
+	if s.length() > MAX_TEXT_CHARS:
+		s = s.substr(0, MAX_TEXT_CHARS).strip_edges()
+	return s
+
+
+## 只保留汉字/英文字母/数字，用于去重和关键词匹配（忽略空格和标点）
+func _norm_for_match(s: String) -> String:
+	var low := s.to_lower()
+	var out := ""
+	for i in low.length():
+		var c := low.unicode_at(i)
+		if (c >= 0x4e00 and c <= 0x9fff) or (c >= 48 and c <= 57) or (c >= 97 and c <= 122):
+			out += char(c)
+	return out
+
+
+func _bigrams(s: String) -> Array:
+	var norm := _norm_for_match(s)
+	var out: Array = []
+	for i in range(norm.length() - 1):
+		var g := norm.substr(i, 2)
+		if not out.has(g):
+			out.append(g)
+	return out
+
+
+func _ensure_loaded(pet_id: String) -> String:
+	var key := _pet_key(pet_id)
+	if _cache.has(key):
+		return key
+	var arr: Array = []
+	if FileAccess.file_exists(DIR + "/" + key + ".json"):
+		var f := FileAccess.open(DIR + "/" + key + ".json", FileAccess.READ)
+		if f != null:
+			var data = JSON.parse_string(f.get_as_text())
+			f.close()
+			if typeof(data) == TYPE_DICTIONARY:
+				var raw = data.get("memories", [])
+				if typeof(raw) == TYPE_ARRAY:
+					for it in raw:
+						if typeof(it) != TYPE_DICTIONARY:
+							continue
+						var text := clean_text(str(it.get("text", "")))
+						if text == "":
+							continue
+						arr.append({
+							"id": int(it.get("id", 0)),
+							"role": _normalize_role(str(it.get("role", ROLE_USER))),
+							"text": text,
+							"t": int(it.get("t", 0)),
+							"source": str(it.get("source", "auto")),
+						})
+	# 修正缺失/重复的 id
+	var used := {}
+	var max_id := 0
+	for it in arr:
+		var id := int(it.get("id", 0))
+		if id <= 0 or used.has(id):
+			max_id += 1
+			id = max_id
+			it["id"] = id
+		used[id] = true
+		if id > max_id:
+			max_id = id
+	_cache[key] = arr
+	return key
+
+
+func _find_by_id(arr: Array, id: int) -> int:
+	for i in arr.size():
+		if int(arr[i].get("id", 0)) == id:
+			return i
+	return -1
+
+
+func _find_duplicate(arr: Array, role: String, text: String, skip_idx: int = -1) -> int:
+	var target := _norm_for_match(role) + "|" + _norm_for_match(text)
+	for i in arr.size():
+		if i == skip_idx:
+			continue
+		var it: Dictionary = arr[i]
+		var key := _norm_for_match(str(it.get("role", ""))) + "|" + _norm_for_match(str(it.get("text", "")))
+		if key == target:
+			return i
+	return -1
+
+
+func _save(pet_id: String) -> void:
+	var key := _pet_key(pet_id)
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(DIR))
+	var f := FileAccess.open(DIR + "/" + key + ".json", FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(JSON.stringify({
+		"version": 1,
+		"pet": key,
+		"memories": _cache.get(key, []),
+	}))
+	f.close()
+
+
+func get_memories(pet_id: String) -> Array:
+	var key := _ensure_loaded(pet_id)
+	return _cache.get(key, []).duplicate(true)
+
+
+func get_count(pet_id: String) -> int:
+	var key := _ensure_loaded(pet_id)
+	return _cache.get(key, []).size()
+
+
+## 新增一条记忆；重复（同角色 + 同内容，忽略标点空格）时不重复添加并返回空字典
+func add_memory(pet_id: String, role: String, text: String, source: String = "auto") -> Dictionary:
+	if pet_id.strip_edges() == "":
+		return {}
+	var key := _ensure_loaded(pet_id)
+	var r := _normalize_role(role)
+	var t := clean_text(text)
+	if t == "":
+		return {}
+	var arr: Array = _cache[key]
+	if _find_duplicate(arr, r, t) >= 0:
+		return {}
+	var next_id := 1
+	for it in arr:
+		next_id = maxi(next_id, int(it.get("id", 0)) + 1)
+	var item := {
+		"id": next_id,
+		"role": r,
+		"text": t,
+		"t": int(Time.get_unix_time_from_system()),
+		"source": source,
+	}
+	arr.append(item)
+	_cache[key] = arr
+	_save(pet_id)
+	memories_changed.emit(_pet_key(pet_id))
+	return item.duplicate(true)
+
+
+## 玩家修改一条记忆的角色或内容
+func update_memory(pet_id: String, id: int, role: String, text: String) -> bool:
+	var key := _ensure_loaded(pet_id)
+	var arr: Array = _cache[key]
+	var idx := _find_by_id(arr, id)
+	if idx < 0:
+		return false
+	var r := _normalize_role(role)
+	var t := clean_text(text)
+	if t == "":
+		return false
+	if _find_duplicate(arr, r, t, idx) >= 0:
+		return false
+	arr[idx]["role"] = r
+	arr[idx]["text"] = t
+	_cache[key] = arr
+	_save(pet_id)
+	memories_changed.emit(key)
+	return true
+
+
+func delete_memory(pet_id: String, id: int) -> bool:
+	var key := _ensure_loaded(pet_id)
+	var arr: Array = _cache[key]
+	var idx := _find_by_id(arr, id)
+	if idx < 0:
+		return false
+	arr.remove_at(idx)
+	_cache[key] = arr
+	_save(pet_id)
+	memories_changed.emit(key)
+	return true
+
+
+## 聊天用：返回 system 提示词里的记忆块（含约定 + 选中的记忆条目）；没有记忆返回空串
+func build_prompt_block(pet_id: String, query_text: String = "") -> String:
+	var arr := get_memories(pet_id)
+	if arr.is_empty():
+		return ""
+	var picked := _select_for_prompt(arr, query_text)
+	var lines := PackedStringArray()
+	lines.append(MODEL_AGREEMENT)
+	lines.append("以下是你和用户的长期记忆（每行前面的角色标签表示说的是谁）：")
+	for it in picked:
+		lines.append("[" + str(it.get("role", ROLE_USER)) + "] " + str(it.get("text", "")))
+	lines.append("请按记忆约定理解这些记忆，自然地用在与用户的对话里；不要编造记忆里没有的事。")
+	return "\n".join(lines)
+
+
+func _select_for_prompt(arr: Array, query_text: String) -> Array:
+	if arr.size() <= MAX_INJECT_COUNT:
+		var total := 0
+		for it in arr:
+			total += str(it.get("text", "")).length()
+		if total <= MAX_INJECT_CHARS:
+			return arr.duplicate(true)
+	var q_grams := _bigrams(query_text)
+	var scored: Array = []
+	for it in arr:
+		var sc := 0
+		if not q_grams.is_empty():
+			var norm_text := _norm_for_match(str(it.get("text", "")))
+			for g in q_grams:
+				if norm_text.contains(g):
+					sc += 1
+		scored.append({"item": it, "score": sc, "t": int(it.get("t", 0)), "id": int(it.get("id", 0))})
+	scored.sort_custom(func(a, b):
+		if int(a["score"]) != int(b["score"]):
+			return int(a["score"]) > int(b["score"])
+		if int(a["t"]) != int(b["t"]):
+			return int(a["t"]) > int(b["t"])
+		return int(a["id"]) > int(b["id"]))
+	var picked: Array = []
+	var total_chars := 0
+	for s in scored:
+		if picked.size() >= MAX_INJECT_COUNT:
+			break
+		var it: Dictionary = s["item"]
+		var l := str(it.get("text", "")).length()
+		if not picked.is_empty() and total_chars + l > MAX_INJECT_CHARS:
+			continue
+		picked.append(it)
+		total_chars += l
+	return picked
+
+
+## 自动抽取用提示词（Qwen ChatML，关闭思考模式直接出正文）
+func build_extraction_prompt(user_text: String, assistant_text: String) -> String:
+	var u := user_text.strip_edges()
+	if u.length() > 160:
+		u = u.substr(0, 160)
+	var a := assistant_text.strip_edges()
+	if a.length() > 700:
+		a = a.substr(0, 700)
+	var sys := "请从下面这一轮用户和助手的对话里，抽取值得长期记住的新信息。\n"
+	sys += "【记忆约定】记忆里的“我”代表用户（玩家），“你”代表助手（宠物/你自己）。每条记忆前面必须带角色标签，角色标签只有两种：\n"
+	sys += "[用户] 写关于用户的事实、称呼、偏好、习惯、近况或约定，用“我”称呼用户；\n"
+	sys += "[助手] 写关于助手的事实、承诺、约定或与用户的关系，用“你”称呼助手。\n"
+	sys += "只记用户明确说过、明确要求记住或双方明确约定的事；寒暄、提问、猜测、宠物自己的想象不要记。\n"
+	sys += "每条最多40个字。只输出记忆行，每行一条，格式必须是 [角色] 内容；如果没有值得记的新信息，只输出：无\n"
+	sys += "不要输出编号、解释、标题、Markdown 或其它内容。"
+	return "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n用户说：" + u + "\n助手回答：" + a + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+## 解析抽取结果：只接受 [用户] / [助手] 开头的行；没有有效行返回空数组
+func parse_extraction_output(raw: String) -> Array:
+	var text := raw.strip_edges()
+	var close_tag := "<" + "/think>"
+	var p := text.rfind(close_tag)
+	if p >= 0:
+		text = text.substr(p + close_tag.length()).strip_edges()
+	elif text.contains("<" + "think"):
+		text = ""
+	text = text.replace("][", "]\n[")
+	var out: Array = []
+	for line in text.split("\n", false):
+		var s := str(line).strip_edges()
+		if s == "":
+			continue
+		# 去掉列表符号/编号（如 "- "、"1. "、"2、"）
+		while s.begins_with("-") or s.begins_with("*") or s.begins_with("•") or s.begins_with("·"):
+			s = s.substr(1).strip_edges()
+		var nl := 0
+		while nl < s.length() and s.unicode_at(nl) >= 48 and s.unicode_at(nl) <= 57:
+			nl += 1
+		if nl > 0 and nl < s.length():
+			var next_c := s.substr(nl, 1)
+			if next_c in [".", "、", ")", "）", "：", ":"]:
+				s = s.substr(nl + 1).strip_edges()
+		var role := ""
+		var content := ""
+		var end_b := s.find("]")
+		var end_q := s.find("】")
+		var end := -1
+		if (s.begins_with("[") or s.begins_with("【")) and (end_b > 1 or end_q > 1):
+			end = end_b if end_b > 1 else end_q
+			var inside := s.substr(1, end - 1).strip_edges()
+			role = _normalize_role(inside)
+			if not (inside in ["用户", "助手", "user", "assistant", "玩家", "宠物"]):
+				role = ""
+			content = s.substr(end + 1).strip_edges()
+		elif s.contains("：") or s.contains(":"):
+			var sep := s.find("：")
+			if sep < 0:
+				sep = s.find(":")
+			var pre := s.substr(0, sep).strip_edges()
+			if pre in ["用户", "助手", "user", "assistant", "玩家", "宠物"]:
+				role = _normalize_role(pre)
+				content = s.substr(sep + 1).strip_edges()
+		if role == "":
+			continue
+		while content.begins_with("：") or content.begins_with(":"):
+			content = content.substr(1).strip_edges()
+		while content.ends_with("]") or content.ends_with("】"):
+			content = content.substr(0, content.length() - 1).strip_edges()
+		content = content.strip_edges()
+		# 去掉包裹的引号
+		for q in ["“", "”", "\"", "「", "」", "『", "』"]:
+			if content.begins_with(q) and content.ends_with(q) and content.length() >= 2:
+				content = content.substr(1, content.length() - 2).strip_edges()
+		if content == "" or content in ["无", "没有", "无。", "……", "...", "…"]:
+			continue
+		if content.contains("<|") or content.contains("im_start") or content.contains("im_end"):
+			continue
+		content = clean_text(content)
+		if content.length() < 2:
+			continue
+		if role == ROLE_USER and content.begins_with("用户") and content.length() > 2:
+			content = "我" + content.substr(2)
+		elif role == ROLE_ASSISTANT and content.begins_with("助手") and content.length() > 2:
+			content = "你" + content.substr(2)
+		out.append({"role": role, "text": content})
+	return out
