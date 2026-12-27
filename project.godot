@@ -21,6 +21,7 @@ boot_splash/fullsize=false
 [autoload]
 
 LegacyDataMigration="*res://scripts/legacy_data_migration.gd"
+AssistantService="*res://scripts/assistant_service.gd"
 FavoritesService="*res://scripts/favorites_service.gd"
 LlmService="*res://scripts/llm_service.gd"
 PetService="*res://scripts/pet_service.gd"

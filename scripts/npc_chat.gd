@@ -665,7 +665,11 @@ func _on_finished(text: String) -> void:
 		LlmService._log("模型回复通过校验：%s" % final_text)
 		if "--debug-llm" in OS.get_cmdline_user_args():
 			print("[chat] 模型回复：%s" % final_text)
-		# 先把完整回复写进聊天记录并落盘，再让宠物气泡显示，避免界面异常影响记录
+		# 先把 AI 最新回答写进全局 Assistant，再把完整回复写进聊天记录并落盘，避免界面异常影响记录
+		var pet_id := str(PetService.pet_id)
+		AssistantService.set_latest_reply(final_text, pet_id)
+		if "--debug-llm" in OS.get_cmdline_user_args():
+			print("[chat] Assistant 已更新最新回答（%s）：%s" % [pet_id, final_text.substr(0, 40)])
 		_record_round(final_text)
 		var pet := _pet()
 		if pet != null and pet.has_method("chat_finish"):
@@ -1121,7 +1125,12 @@ func _save_log() -> void:
 	var f := FileAccess.open(LOG_PATH, FileAccess.WRITE)
 	if f == null:
 		return
-	f.store_string(JSON.stringify({"version": 1, "rounds": _log}))
+	# assistant 字段镜像全局 Assistant 里保存的 AI 最新一条回答，方便直接查看聊天记录文件
+	f.store_string(JSON.stringify({
+		"version": 1,
+		"assistant": AssistantService.get_latest(),
+		"rounds": _log,
+	}))
 	f.close()
 
 func _on_log_pressed() -> void:
@@ -1542,6 +1551,7 @@ func _on_log_clear_pressed() -> void:
 		return
 	_log_clear_armed = 0.0
 	_tts_stop()
+	AssistantService.clear()
 	_log.clear()
 	_save_log()
 	_refresh_log_panel()
