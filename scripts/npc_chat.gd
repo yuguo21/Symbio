@@ -1,6 +1,6 @@
 extends Control
 ## 宠物对话模块（原 AI 弹幕模块，与宠物模块整合为一个功能）
-## 玩家在底部输入框发消息，本地组件模型（Qwen3-0.6B，LlmService）生成回复，
+## 玩家在底部输入框发消息，本地组件模型（Qwen3.5-0.8B，LlmService）生成回复，
 ## 由场景里的宠物用头顶对话框回复玩家（淡入淡出，见 pet.gd / pet_bubble.gd），不再是弹幕飘过
 ## 挂在公共 control_bar.gd 上，125 个场景自动生效；输入框区域让给键盘/按钮，其余不挡触摸
 ## 模型能力：prompt_format = "qwen3"，能读中文，中文直连模型不翻译，
@@ -10,7 +10,7 @@ const PetData := preload("res://scripts/pet_service.gd")
 const BTN_H := 34.0
 const MARGIN_X := 24.0
 const MARGIN_BOTTOM := 16.0
-## 还原千问3-0.6B 原始用法：不带提示词后回复可能更长（讲故事等），输出上限 1024 token，避免半句截断
+## 原始用法：不带提示词后回复可能更长（讲故事等），输出上限 1024 token，避免半句截断
 const MAX_TOKENS := 1024
 ## 等模型回复不设时长上限：一直等到模型生成结束（LlmService 的 finished / failed 信号）
 ## 原始回复长度上限（字符）：不再限定 10~16 字一句话，模型说多长就原样显示（2048 与 1024 token 上限匹配）
@@ -552,7 +552,7 @@ func _start_generation(model_input: String, original_text: String) -> void:
 	# start 失败时 LlmService 会同步发出 failed 信号，由 _on_failed 结束等待；不做本地兜底回复
 	LlmService.start(prompt, MAX_TOKENS)
 
-## 千问3-0.6B 官方 ChatML：玩家给这只宠物写了人设就作为 system 消息带上（每轮都带，模型本身无跨轮状态），
+## 千问3.5 沿用官方 ChatML：玩家给这只宠物写了人设就作为 system 消息带上（每轮都带，模型本身无跨轮状态），
 ## 没写人设则是裸聊天（只发玩家原话）；assistant 后空 think 块保持关闭思考模式，直接出正文
 func _build_prompt(user_text: String) -> String:
 	var persona := _persona_for(str(PetService.pet_id))

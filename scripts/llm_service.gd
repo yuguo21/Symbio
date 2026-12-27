@@ -13,15 +13,15 @@ signal component_changed()
 signal component_progress(done_bytes: int, total_bytes: int)
 signal component_finished(ok: bool, message: String)
 
-const DEFAULT_MODEL_FILE := "qwen3-0.6b-q4_k_m.gguf"
-const DEFAULT_MODEL_NAME := "Qwen3-0.6B"
+const DEFAULT_MODEL_FILE := "qwen3.5-0.8b-ud-q4_k_xl.gguf"
+const DEFAULT_MODEL_NAME := "Qwen3.5-0.8B"
 const DEFAULT_PROMPT_FORMAT := "qwen3"
 const COMPONENT_DIR := "user://llm_component"
 const MANIFEST_PATH := "res://data/component_ai.json"
 const LOG_PATH := "user://llm_debug.log"
 const N_CTX := 32768
 const N_THREADS := 4
-# 模型约 400MB，不设 HTTPRequest 总超时（0=不限时），由玩家点击取消或网络错误结束
+## 模型约 533MB，不设 HTTPRequest 总超时（0=不限时），由玩家点击取消或网络错误结束
 const DL_TIMEOUT := 0.0
 const PROGRESS_INTERVAL := 0.1
 

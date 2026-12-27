@@ -2,15 +2,15 @@
   "components": {
     "ai_danmaku": {
       "name": "宠物模块",
-      "model": "Qwen3-0.6B",
+      "model": "Qwen3.5-0.8B",
       "prompt_format": "qwen3",
-      "file": "qwen3-0.6b-q4_k_m.gguf",
-      "bytes": 396705472,
-      "size_text": "约 378 MB",
+      "file": "qwen3.5-0.8b-ud-q4_k_xl.gguf",
+      "bytes": 558772480,
+      "size_text": "约 533 MB",
       "urls": [
-        "https://hf-mirror.com/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
-        "https://www.modelscope.cn/api/v1/models/unsloth/Qwen3-0.6B-GGUF/repo?Revision=master&FilePath=Qwen3-0.6B-Q4_K_M.gguf",
-        "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
+        "https://hf-mirror.com/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-UD-Q4_K_XL.gguf",
+        "https://www.modelscope.cn/api/v1/models/unsloth/Qwen3.5-0.8B-GGUF/repo?Revision=master&FilePath=Qwen3.5-0.8B-UD-Q4_K_XL.gguf",
+        "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-UD-Q4_K_XL.gguf"
       ]
     }
   }
