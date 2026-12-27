@@ -63,6 +63,11 @@ var _tts_voice_opt: OptionButton
 var _tts_replay_btn: Button
 var _tts_stop_btn: Button
 var _tts_utt_id := 0
+# 长回复按句子分段朗读（系统 TTS 单次输入有长度上限，分段后可完整读完）
+const TTS_CHUNK_CHARS := 900
+var _tts_chunks: PackedStringArray = PackedStringArray()
+var _tts_playing := false
+var _tts_silent_sec := 0.0
 var _pending_idx := -1       # 当前正在生成的那一轮在 _log 里的下标（-1 表示没有）
 var _last_stream_save_ms := 0
 var _last_stream_scroll_ms := 0
@@ -452,6 +457,7 @@ func _process(dt: float) -> void:
 	if not _enabled:
 		return
 	_layout_row()
+	_tick_tts_queue(dt)
 	# 生成过程中每 0.4 秒把正在流出来的半句落一次盘，应用被系统杀掉也不丢
 	if _pending_idx >= 0 and _pending_idx < _log.size():
 		var item: Dictionary = _log[_pending_idx]
@@ -1436,14 +1442,79 @@ func _tts_speak(text: String, force: bool = false) -> void:
 		_tts_voice_id = _default_tts_voice_id()
 	if _tts_voice_id == "":
 		return
-	DisplayServer.tts_stop()
-	_tts_utt_id += 1
-	# volume=90，pitch=1.0，rate=1.0，interrupt=true：新回复会打断上一段未读完的朗读
-	DisplayServer.tts_speak(t, _tts_voice_id, 90, 1.0, 1.0, _tts_utt_id, true)
+	_tts_stop()
+	_tts_chunks = _tts_split_chunks(t)
+	if _tts_chunks.is_empty():
+		return
+	_tts_playing = true
+	_tts_silent_sec = 0.0
+	_speak_next_tts_chunk()
 	if "--debug-llm" in OS.get_cmdline_user_args():
-		print("[chat] TTS 开始朗读（%s）：%s" % [_tts_voice_id, t.substr(0, 40)])
+		print("[chat] TTS 开始朗读（%s），共 %d 字，分 %d 段：%s" % [_tts_voice_id, t.length(), _tts_chunks.size() + 1, t.substr(0, 40)])
+
+## 按句子边界把长文本切成不超过 TTS_CHUNK_CHARS 的分段
+func _tts_split_chunks(t: String) -> PackedStringArray:
+	var out := PackedStringArray()
+	var s := t.strip_edges()
+	while s.length() > TTS_CHUNK_CHARS:
+		var cut := -1
+		var min_cut := int(TTS_CHUNK_CHARS * 0.6)
+		for i in range(mini(TTS_CHUNK_CHARS, s.length()), min_cut, -1):
+			var ch := s.substr(i - 1, 1)
+			if ch in ["。", "！", "？", "；", ".", "!", "?", ";", "\n", "…"]:
+				cut = i
+				break
+		if cut <= 0:
+			cut = TTS_CHUNK_CHARS
+		out.append(s.substr(0, cut).strip_edges())
+		s = s.substr(cut).strip_edges()
+	if s != "":
+		out.append(s)
+	return out
+
+func _speak_next_tts_chunk() -> void:
+	if not _tts_playing or _tts_chunks.is_empty():
+		_tts_playing = false
+		_tts_chunks.clear()
+		return
+	if not _tts_available or not _tts_feature_ok:
+		_tts_playing = false
+		_tts_chunks.clear()
+		return
+	var chunk := str(_tts_chunks[0])
+	_tts_chunks.remove_at(0)
+	_tts_silent_sec = 0.0
+	_tts_utt_id += 1
+	# volume=90，pitch=1.0，rate=1.0，interrupt=true：每段读完后才读下一段
+	DisplayServer.tts_speak(chunk, _tts_voice_id, 90, 1.0, 1.0, _tts_utt_id, true)
+	if "--debug-llm" in OS.get_cmdline_user_args() and not _tts_chunks.is_empty():
+		print("[chat] TTS 分段朗读：本段 %d 字，剩余 %d 段" % [chunk.length(), _tts_chunks.size()])
+
+## 每帧检查：当前分段读完且还有下一段时继续读
+func _tick_tts_queue(dt: float) -> void:
+	if not _tts_playing:
+		return
+	if not _tts_available or not _tts_feature_ok:
+		_tts_playing = false
+		_tts_chunks.clear()
+		return
+	if DisplayServer.tts_is_speaking():
+		_tts_silent_sec = 0.0
+		return
+	# 留一点启动缓冲，避免引擎刚调用还没开口时被误判成读完
+	_tts_silent_sec += dt
+	if _tts_silent_sec < 0.8:
+		return
+	_tts_silent_sec = 0.0
+	if _tts_chunks.is_empty():
+		_tts_playing = false
+		return
+	_speak_next_tts_chunk()
 
 func _tts_stop() -> void:
+	_tts_chunks.clear()
+	_tts_playing = false
+	_tts_silent_sec = 0.0
 	_tts_utt_id += 1
 	if _tts_feature_ok:
 		DisplayServer.tts_stop()
