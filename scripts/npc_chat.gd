@@ -63,6 +63,7 @@ var _tts_voice_opt: OptionButton
 var _tts_replay_btn: Button
 var _tts_stop_btn: Button
 var _tts_utt_id := 0
+var _tts_retry_sec := 0.0
 # 长回复按句子分段朗读（系统 TTS 单次输入有长度上限，分段后可完整读完）
 const TTS_CHUNK_CHARS := 900
 var _tts_chunks: PackedStringArray = PackedStringArray()
@@ -739,6 +740,12 @@ func _process(dt: float) -> void:
 		return
 	_layout_row()
 	_tick_tts_queue(dt)
+	# Android 的系统 TTS 引擎初始化是异步的：打开聊天记录时若语音列表还是空的，定时重试探测
+	if _log_open and not _tts_available:
+		_tts_retry_sec += dt
+		if _tts_retry_sec >= 0.6:
+			_tts_retry_sec = 0.0
+			_refresh_tts_voices()
 	# 记忆抽取排队：模型空闲时再出发（例如上一轮环境低语/短句刚结束）
 	if not _mem_extracting and not _ai_active and not _mem_queue.is_empty() and not LlmService.is_busy():
 		_maybe_start_memory_extraction()
@@ -1601,6 +1608,7 @@ func _on_log_pressed() -> void:
 	if _pending_idx >= 0:
 		_save_log()
 	# 系统 TTS 引擎可能延迟就绪：每次打开面板重新探测一次语音列表
+	_tts_retry_sec = 0.0
 	_refresh_tts_voices()
 	_log_open = true
 	_sync_log_font_controls()
@@ -1826,7 +1834,7 @@ func _sync_tts_controls() -> void:
 	if not _tts_available:
 		_tts_btn.disabled = true
 		_tts_btn.text = "朗读：无语音"
-		_tts_btn.tooltip_text = "这台设备没有可用的系统语音（TTS），无法开启朗读"
+		_tts_btn.tooltip_text = "尚未检测到系统 TTS 语音；打开本面板后会持续重试检测"
 		_tts_btn.add_theme_stylebox_override("normal", _sb(Color(0.07, 0.09, 0.12, 0.55), Color(0.20, 0.24, 0.30, 0.55), 6.0, 6.0))
 		_tts_btn.add_theme_color_override("font_color", Color(0.45, 0.50, 0.58))
 		if _tts_voice_opt != null:
