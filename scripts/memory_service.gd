@@ -292,7 +292,7 @@ func build_extraction_prompt(user_text: String, assistant_text: String) -> Strin
 	var sys := """你是记忆整理助手。只从最后这一轮对话提取值得长期记住的新信息。
 约定：记忆里的“我”代表用户（玩家），“你”代表助手（宠物）。
 每条记忆必须带角色标签：[用户] 写用户明确说过的名字、喜好、习惯、近况或约定，用“我”写；[助手] 只写助手自己的名字（如：你叫豆豆）和助手答应的事，用“你”写；用户的喜好/名字写进[用户]；打招呼、客气、附和、安慰都不要记。
-只记用户明说的，不猜测不编造；寒暄和提问不记；每条不超过40字，用陈述句；只输出记忆行或“无”，不要编号、解释或标题。下面示例只学格式，不要照抄：
+只记用户明说的，不猜测不编造；寒暄和提问不记；每条不超过40字、最多3条，用陈述句；只输出记忆行或“无”，不要编号、解释或标题。下面示例只学格式，不要照抄：
 用户说：我叫阿明，喜欢跑步。
 助手回答：阿明你好。
 [用户] 我叫阿明
@@ -347,7 +347,7 @@ func _assistant_name_ok(text: String, assistant_norm: String) -> bool:
 ## 抽取结果校验：0.8B 偶尔把招呼、附和当成记忆，或编造承诺；入库前按约定再过滤一遍
 func _is_valid_entry(role: String, text: String, user_text: String, assistant_text: String) -> bool:
 	var t := text.strip_edges()
-	if t.length() < 2:
+	if t.length() < 2 or t.length() > 60:
 		return false
 	if t.contains("？") or t.contains("?"):
 		return false

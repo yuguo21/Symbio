@@ -69,7 +69,7 @@ var _tts_chunks: PackedStringArray = PackedStringArray()
 var _tts_playing := false
 var _tts_silent_sec := 0.0
 # 长期记忆自动抽取：每轮宠物回复完成后，用同一个 0.8B 模型在后台整理本轮记忆
-const MEM_EXTRACT_MAX_TOKENS := 320
+const MEM_EXTRACT_MAX_TOKENS := 96
 const MEM_SCROLL_H := 150.0
 var _mem_extracting := false
 var _mem_extract_buf := ""
