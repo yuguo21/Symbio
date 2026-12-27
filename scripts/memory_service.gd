@@ -291,7 +291,7 @@ func build_extraction_prompt(user_text: String, assistant_text: String) -> Strin
 		a = a.substr(0, 700)
 	var sys := """你是记忆整理助手。只从最后这一轮对话提取值得长期记住的新信息。
 约定：记忆里的“我”代表用户（玩家），“你”代表助手（宠物）。
-每条记忆必须带角色标签：[用户] 写用户明确说过的名字、喜好、习惯、近况或约定，用“我”写；[助手] 只写双方说好的称呼和助手答应的事，用“你”写；打招呼、客气、附和、安慰都不要记。
+每条记忆必须带角色标签：[用户] 写用户明确说过的名字、喜好、习惯、近况或约定，用“我”写；[助手] 只写助手自己的名字（如：你叫豆豆）和助手答应的事，用“你”写；用户的喜好/名字写进[用户]；打招呼、客气、附和、安慰都不要记。
 只记用户明说的，不猜测不编造；寒暄和提问不记；每条不超过40字，用陈述句；只输出记忆行或“无”，不要编号、解释或标题。下面示例只学格式，不要照抄：
 用户说：我叫阿明，喜欢跑步。
 助手回答：阿明你好。
@@ -323,6 +323,27 @@ func _contains_any(s: String, tokens: Array) -> bool:
 	return false
 
 
+## 助手记忆里说“你叫X”，必须是助手这轮真的自称过 X（“我叫X / 我是X / 叫我X”），
+## 避免把用户的名字（“小昭”）误记成助手自己的名字
+func _assistant_name_ok(text: String, assistant_norm: String) -> bool:
+	var pos := text.find("你叫")
+	if pos < 0:
+		return false
+	var rest := text.substr(pos + 2).strip_edges()
+	if rest.begins_with("我"):
+		return false
+	var name := ""
+	for i in rest.length():
+		var c := rest.unicode_at(i)
+		if (c >= 0x4e00 and c <= 0x9fff) or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+			name += char(c)
+		else:
+			break
+	if name.length() < 1 or name.length() > 12:
+		return false
+	return assistant_norm.contains("我叫" + name) or assistant_norm.contains("我是" + name) or assistant_norm.contains("叫我" + name)
+
+
 ## 抽取结果校验：0.8B 偶尔把招呼、附和当成记忆，或编造承诺；入库前按约定再过滤一遍
 func _is_valid_entry(role: String, text: String, user_text: String, assistant_text: String) -> bool:
 	var t := text.strip_edges()
@@ -347,17 +368,24 @@ func _is_valid_entry(role: String, text: String, user_text: String, assistant_te
 		if has_ctx and user_text.strip_edges() != "" and not _shares_bigram(t, user_text):
 			return false
 		return true
-	# 助手记忆：只收“说好的称呼 / 明确答应的事”，且助手这轮必须真的有答应或起名的意思
+	# 助手记忆：只收“助手自己的名字”或“明确答应的事”；用户的名字/喜好不能写成助手记忆
 	var assistant_norm := _norm_for_match(assistant_text)
 	var user_norm := _norm_for_match(user_text)
-	var explicit_yes := _contains_any(assistant_norm, ["我叫", "我是", "你叫", "你的名字", "答应", "约定", "说好", "我会", "我每天", "我每晚", "提醒你", "叫我", "记住了", "记下了", "记得"])
-	var soft_yes := _contains_any(assistant_norm, ["好的", "好呀", "可以", "没问题", "行", "嗯好"]) and _contains_any(user_norm, ["叫", "名字", "提醒", "答应", "记住", "约定", "说好", "每天", "每晚", "每周", "以后", "记得"])
-	if has_ctx and not (explicit_yes or soft_yes):
+	var own_name_ok := _assistant_name_ok(t, assistant_norm)
+	var promise_ok := _contains_any(norm, ["答应", "约定", "说好", "提醒", "记住", "记得", "每天", "每晚", "每周", "每月", "负责", "监督", "陪你", "陪我", "会"])
+	if not own_name_ok and not promise_ok:
 		return false
-	if has_ctx and not _shares_bigram(t, user_text + " " + assistant_text):
+	# 形如“你叫我小昭，喜欢下雨天”既不是助手名字也不是承诺，直接拒绝
+	if norm.begins_with("你叫我") or norm.begins_with("你称呼我"):
 		return false
-	if not _contains_any(norm, ["叫", "名字", "答应", "约定", "说好", "提醒", "记住", "记得", "会", "每天", "每晚", "每周", "每月", "以后", "陪你", "监督", "负责"]):
-		return false
+	if has_ctx:
+		if not own_name_ok:
+			var explicit_yes := _contains_any(assistant_norm, ["答应", "约定", "说好", "我会", "我每天", "我每晚", "提醒你", "记住了", "记下了", "记得", "好的", "好呀", "可以", "没问题", "嗯好", "行"])
+			var soft_yes := _contains_any(assistant_norm, ["好的", "好呀", "可以", "没问题", "行"]) and _contains_any(user_norm, ["叫", "名字", "提醒", "答应", "记住", "约定", "说好", "每天", "每晚", "每周", "以后", "记得"])
+			if not (explicit_yes and (own_name_ok or _contains_any(user_norm, ["提醒", "答应", "约定", "说好", "每天", "每晚", "每周", "记住", "记得"]) or _contains_any(assistant_norm, ["我会", "我每天", "我每晚"]))) and not soft_yes:
+				return false
+		if not _shares_bigram(t, user_text + " " + assistant_text):
+			return false
 	return true
 
 
