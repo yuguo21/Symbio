@@ -1232,7 +1232,12 @@ func _normalize_reply_any(s: String) -> String:
 		out += char(c)
 	out = out.replace("<|im_start|>", "").replace("<|im_end|>", "")
 	out = out.replace("<think>", "").replace("</think>", "")
-	return _collapse_same_punct(out).strip_edges()
+	out = _collapse_same_punct(out).strip_edges()
+	# 模型偶尔会模仿长期记忆里的角色标签，回复开头只保留正文
+	for tag in ["[助手]", "[用户]", "【助手】", "【用户】", "助手：", "助手:", "用户：", "用户:"]:
+		while out.begins_with(tag):
+			out = out.substr(tag.length()).strip_edges()
+	return out
 
 func _normalize_reply(s: String) -> String:
 	return _normalize_reply_any(s)
