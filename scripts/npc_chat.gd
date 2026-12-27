@@ -808,8 +808,13 @@ func _layout_row() -> void:
 		var ew := maxf(200.0, pw - 24.0)
 		_mem_scroll.custom_minimum_size = Vector2(ew, 80.0)
 		var min_h := _mem_panel.get_combined_minimum_size().y
-		var ph := minf(avail, maxf(min_h + 110.0, size.y * 0.62))
-		_mem_scroll.custom_minimum_size = Vector2(ew, maxf(80.0, ph - (min_h - 80.0)))
+		var chrome := maxf(0.0, min_h - 80.0)
+		# 记忆少时面板收紧（一行约 42px），多了才长到 62% 屏高并在列表内滚动
+		var rows := _mem_list.get_child_count() if _mem_list != null else 0
+		var want_scroll := clampf(float(rows) * 42.0 + 12.0, 96.0, 420.0)
+		var max_ph := minf(avail, maxf(min_h + 340.0, size.y * 0.62))
+		var ph := clampf(chrome + want_scroll, min_h, max_ph)
+		_mem_scroll.custom_minimum_size = Vector2(ew, maxf(80.0, ph - chrome))
 		_mem_panel.custom_minimum_size = Vector2(pw, 0.0)
 		_mem_panel.size = Vector2(pw, ph)
 		_mem_panel.position = Vector2(x, maxf(8.0, y - ph - 8.0))
