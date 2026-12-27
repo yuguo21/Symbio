@@ -1098,7 +1098,7 @@ func _finish_memory_extraction(text: String) -> void:
 	if not _ai_active and _status_hold <= 0.0:
 		_set_status("")
 	var pet_id := str(round_item.get("pet", ""))
-	var entries: Array = MemoryService.parse_extraction_output(text)
+	var entries: Array = MemoryService.parse_extraction_output(text, str(round_item.get("u", "")), str(round_item.get("a", "")))
 	var added := 0
 	for e in entries:
 		var item: Dictionary = MemoryService.add_memory(pet_id, str(e.get("role", "")), str(e.get("text", "")), "auto")

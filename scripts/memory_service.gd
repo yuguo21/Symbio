@@ -280,7 +280,8 @@ func _select_for_prompt(arr: Array, query_text: String) -> Array:
 
 
 ## 自动抽取用提示词（Qwen ChatML，关闭思考模式直接出正文）
-## 0.8B 小模型对抽象规则不敏感，用简短的“只学格式”示例把它扳到 [用户]/[助手] 的写法上
+## 0.8B 小模型对抽象规则不敏感，用简短的“只学格式”示例把它扳到 [用户]/[助手] 的写法上；
+## 提示词越短，CPU 上的 prompt 处理越快（实测 670 字约 78s，430 字约 55s）
 func build_extraction_prompt(user_text: String, assistant_text: String) -> String:
 	var u := user_text.strip_edges()
 	if u.length() > 160:
@@ -288,30 +289,80 @@ func build_extraction_prompt(user_text: String, assistant_text: String) -> Strin
 	var a := assistant_text.strip_edges()
 	if a.length() > 700:
 		a = a.substr(0, 700)
-	var sys := """你是长期记忆整理助手。请只从最后这一轮对话里，提取值得长期记住的新信息。
-【记忆约定】记忆里的“我”代表用户（玩家），“你”代表助手（宠物）。每条记忆前面必须带角色标签：
-[用户] 写用户明确说过的关于自己的名字、身份、喜好、习惯、近况或约定，用“我”来写；
-[助手] 写助手明确答应/承诺的事，或双方说好的称呼和人设，用“你”来写。
-规则：只记用户明确说过的内容，不猜测、不编造，不把助手的提问或客套当成事实；寒暄和普通提问不记；每条不超过40字，必须是陈述句，不要写问句；只输出记忆行或“无”，不要编号、解释、标题或其它内容。
-下面示例只学格式，绝对不要照抄示例内容：
-用户说：我叫阿明，平时喜欢跑步。
-助手回答：阿明你好，我记住了。
+	var sys := """你是记忆整理助手。只从最后这一轮对话提取值得长期记住的新信息。
+约定：记忆里的“我”代表用户（玩家），“你”代表助手（宠物）。
+每条记忆必须带角色标签：[用户] 写用户明确说过的名字、喜好、习惯、近况或约定，用“我”写；[助手] 只写双方说好的称呼和助手答应的事，用“你”写；打招呼、客气、附和、安慰都不要记。
+只记用户明说的，不猜测不编造；寒暄和提问不记；每条不超过40字，用陈述句；只输出记忆行或“无”，不要编号、解释或标题。下面示例只学格式，不要照抄：
+用户说：我叫阿明，喜欢跑步。
+助手回答：阿明你好。
 [用户] 我叫阿明
-[用户] 我平时喜欢跑步
-
-用户说：以后你就叫豆豆，每晚十点提醒我睡觉。
-助手回答：好的，我叫豆豆，每晚十点提醒你睡觉。
+[用户] 我喜欢跑步
+用户说：以后你叫豆豆，每晚提醒我睡觉。
+助手回答：好的，我叫豆豆。
 [助手] 你叫豆豆
-[助手] 你答应每晚十点提醒用户睡觉
+[助手] 你答应每晚提醒我睡觉"""
+	return "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n用户说：" + u + "\n助手回答：" + a + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
-用户说：今天好累啊。
-助手回答：辛苦啦，早点休息。
-无"""
-	return "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n请整理最后这一轮对话，只输出记忆行或“无”：\n用户说：" + u + "\n助手回答：" + a + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+## 两个字符串是否至少共享一个中文/字母数字 bigram（用于判断记忆和当轮对话有真实关联）
+func _shares_bigram(a: String, b: String) -> bool:
+	var ga := _bigrams(a)
+	if ga.is_empty():
+		return false
+	var nb := _norm_for_match(b)
+	for g in ga:
+		if nb.contains(g):
+			return true
+	return false
+
+
+func _contains_any(s: String, tokens: Array) -> bool:
+	for t in tokens:
+		if s.contains(str(t)):
+			return true
+	return false
+
+
+## 抽取结果校验：0.8B 偶尔把招呼、附和当成记忆，或编造承诺；入库前按约定再过滤一遍
+func _is_valid_entry(role: String, text: String, user_text: String, assistant_text: String) -> bool:
+	var t := text.strip_edges()
+	if t.length() < 2:
+		return false
+	if t.contains("？") or t.contains("?"):
+		return false
+	var norm := _norm_for_match(t)
+	if norm == "":
+		return false
+	# 纯招呼/客套不是长期记忆（带名字、称呼、承诺等信息的除外）
+	if norm.begins_with("你好") or norm.begins_with("您好") or norm.begins_with("嗨") or norm.begins_with("哈喽") or norm.begins_with("早上好") or norm.begins_with("晚上好") or norm.begins_with("晚安") or norm.begins_with("谢谢") or norm.begins_with("不客气"):
+		if not _contains_any(norm, ["叫", "名字", "答应", "约定", "说好", "提醒", "记住", "记得", "喜欢", "讨厌", "住", "岁", "工作", "养", "会", "每天", "每晚"]):
+			return false
+	# 示例照抄防护：示例里的名字/内容没在对话里出现，就不许收
+	var dialogue := _norm_for_match(user_text + " " + assistant_text)
+	for tok in ["阿明", "豆豆", "跑步"]:
+		if norm.contains(tok) and not dialogue.contains(tok):
+			return false
+	var has_ctx := user_text.strip_edges() != "" or assistant_text.strip_edges() != ""
+	if role == ROLE_USER:
+		if has_ctx and user_text.strip_edges() != "" and not _shares_bigram(t, user_text):
+			return false
+		return true
+	# 助手记忆：只收“说好的称呼 / 明确答应的事”，且助手这轮必须真的有答应或起名的意思
+	var assistant_norm := _norm_for_match(assistant_text)
+	var user_norm := _norm_for_match(user_text)
+	var explicit_yes := _contains_any(assistant_norm, ["我叫", "我是", "你叫", "你的名字", "答应", "约定", "说好", "我会", "我每天", "我每晚", "提醒你", "叫我", "记住了", "记下了", "记得"])
+	var soft_yes := _contains_any(assistant_norm, ["好的", "好呀", "可以", "没问题", "行", "嗯好"]) and _contains_any(user_norm, ["叫", "名字", "提醒", "答应", "记住", "约定", "说好", "每天", "每晚", "每周", "以后", "记得"])
+	if has_ctx and not (explicit_yes or soft_yes):
+		return false
+	if has_ctx and not _shares_bigram(t, user_text + " " + assistant_text):
+		return false
+	if not _contains_any(norm, ["叫", "名字", "答应", "约定", "说好", "提醒", "记住", "记得", "会", "每天", "每晚", "每周", "每月", "以后", "陪你", "监督", "负责"]):
+		return false
+	return true
 
 
 ## 解析抽取结果：只接受 [用户] / [助手] 开头的行；没有有效行返回空数组
-func parse_extraction_output(raw: String) -> Array:
+func parse_extraction_output(raw: String, user_text: String = "", assistant_text: String = "") -> Array:
 	var text := raw.strip_edges()
 	var close_tag := "<" + "/think>"
 	var p := text.rfind(close_tag)
@@ -373,9 +424,13 @@ func parse_extraction_output(raw: String) -> Array:
 		content = clean_text(content)
 		if content.length() < 2:
 			continue
+		# 按记忆约定归一：用户统一用“我”，助手统一用“你”（0.8B 偶尔写成“用户/玩家”）
 		if role == ROLE_USER and content.begins_with("用户") and content.length() > 2:
 			content = "我" + content.substr(2)
 		elif role == ROLE_ASSISTANT and content.begins_with("助手") and content.length() > 2:
 			content = "你" + content.substr(2)
+		content = content.replace("用户", "我").replace("玩家", "我")
+		if not _is_valid_entry(role, content, user_text, assistant_text):
+			continue
 		out.append({"role": role, "text": content})
 	return out
