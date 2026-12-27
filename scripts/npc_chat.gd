@@ -626,13 +626,28 @@ func _start_generation(model_input: String, original_text: String) -> void:
 	LlmService.start(prompt, AI_UNLIMITED_TOKENS)
 
 ## 千问3.5 沿用官方 ChatML：玩家给这只宠物写了人设就作为 system 消息带上（每轮都带，模型本身无跨轮状态），
-## 没写人设则是裸聊天（只发玩家原话）；assistant 后空 think 块保持关闭思考模式，直接出正文
+## 没写人设则是裸聊天（只发玩家原话）；assistant 后空 think 块保持关闭思考模式，直接出正文。
+## 同一只宠物的上一轮 AI 回答会作为 assistant 消息放回上下文（来自全局 AssistantService），让模型接着自己刚说过的话聊
 func _build_prompt(user_text: String) -> String:
-	var persona := _persona_for(str(PetService.pet_id))
+	var pet_id := str(PetService.pet_id)
+	var persona := _persona_for(pet_id)
 	var sys := ""
 	if persona != "":
 		sys = "<|im_start|>system\n" + persona + "<|im_end|>\n"
-	return sys + "<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+	var prev_assistant := ""
+	var prev_pet := ""
+	if AssistantService.has_reply():
+		var latest: Dictionary = AssistantService.get_latest()
+		prev_pet = str(latest.get("pet", ""))
+		if prev_pet == pet_id:
+			prev_assistant = str(latest.get("text", "")).strip_edges()
+	var ctx := ""
+	if prev_assistant != "":
+		# 与关闭思考模式的 assistant 轮格式保持一致：空 think 块 + 上轮回答
+		ctx = "<|im_start|>assistant\n<think>\n\n</think>\n\n" + prev_assistant + "<|im_end|>\n"
+		if "--debug-llm" in OS.get_cmdline_user_args():
+			print("[chat] 上下文加入上轮 assistant 消息（%s，%d 字）：%s" % [pet_id, prev_assistant.length(), prev_assistant.substr(0, 50)])
+	return sys + ctx + "<|im_start|>user\n" + user_text + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 func _on_chunk(text: String) -> void:
 	if not _enabled or not _ai_active or text == "":
