@@ -10,22 +10,22 @@ const PetData := preload("res://scripts/pet_service.gd")
 const BTN_H := 34.0
 const MARGIN_X := 24.0
 const MARGIN_BOTTOM := 16.0
-## 原始用法：不带提示词后回复可能更长（讲故事等），输出上限 1024 token，避免半句截断
-const MAX_TOKENS := 1024
-## 等模型回复不设时长上限：一直等到模型生成结束（LlmService 的 finished / failed 信号）
-## 原始回复长度上限（字符）：不再限定 10~16 字一句话，模型说多长就原样显示（2048 与 1024 token 上限匹配）
-const MAX_REPLY_CHARS := 2048
+## AI 回复：不限制最大 token 数（一直生成到模型自然结束或上下文写满），也不限制等待/回复时间
+## 回复字符数也不做截断，模型说多长就原样显示、保存
+const AI_UNLIMITED_TOKENS := -1
 const PLACEHOLDER := "和宠物说点什么…"
 ## 聊天记录持久化：存在手机应用私有目录，重启不丢；最多保留最近 LOG_MAX_ROUNDS 轮
 const LOG_PATH := "user://chat_history.json"
 const LOG_MAX_ROUNDS := 300
 const LOG_SCROLL_H := 220.0
-## 聊天记录字号：小（默认，即原来的字号）/ 中 / 大；选择结果存在本地
+## 聊天记录设置（字号 / 朗读开关 / 朗读音色）存在本地
 const LOG_FS_PATH := "user://chat_prefs.json"
-const LOG_FS_SMALL := 13
-const LOG_FS_MEDIUM := 16
-const LOG_FS_LARGE := 20
-const LOG_FS_LABELS := {"small": "小", "medium": "中", "large": "大"}
+const LOG_FS_DEFAULT := 13
+const LOG_FS_MIN := 9
+const LOG_FS_MAX := 36
+const LOG_FS_LEGACY := {"small": 13, "medium": 16, "large": 20}
+const LOG_TTS_ROW_H := 34.0
+const LOG_PANEL_CHROME_H := 62.0 + LOG_TTS_ROW_H + 8.0
 ## 玩家自定义人设：四种宠物各一份，存在本地 JSON；聊天时作为 system 消息发给模型，留空则退回裸聊天
 const PERSONA_PATH := "user://persona.json"
 const PERSONA_MAX_CHARS := 300
@@ -47,8 +47,22 @@ var _log_open := false
 var _log_clear_btn: Button
 var _log_clear_armed := 0.0
 var _log_wrap_w := 0.0
-var _log_fs_key := "small"
-var _log_size_btns: Dictionary = {}
+var _log_fs := LOG_FS_DEFAULT
+var _log_fs_val: Label
+var _log_fs_dec_btn: Button
+var _log_fs_inc_btn: Button
+# 聊天记录朗读（系统 TTS）：默认关闭；机器没有可用系统语音时不能开启
+var _tts_feature_ok := false
+var _tts_available := false
+var _tts_want_enabled := false
+var _tts_enabled := false
+var _tts_voices: Array = []
+var _tts_voice_id := ""
+var _tts_btn: Button
+var _tts_voice_opt: OptionButton
+var _tts_replay_btn: Button
+var _tts_stop_btn: Button
+var _tts_utt_id := 0
 var _pending_idx := -1       # 当前正在生成的那一轮在 _log 里的下标（-1 表示没有）
 var _last_stream_save_ms := 0
 var _last_stream_scroll_ms := 0
@@ -82,6 +96,9 @@ func _ready() -> void:
 	_load_log_prefs()
 	_load_personas()
 	_build_input_row()
+	_refresh_tts_voices()
+	_sync_log_font_controls()
+	_sync_tts_controls()
 	LlmService.chunk.connect(_on_chunk)
 	LlmService.finished.connect(_on_finished)
 	LlmService.failed.connect(_on_failed)
@@ -113,6 +130,7 @@ func set_enabled(on: bool) -> void:
 	if not on:
 		_close_log_panel()
 		_close_persona_panel()
+		_tts_stop()
 		if _edit != null and _edit.has_focus():
 			_edit.release_focus()
 		LlmService.typing = false
@@ -133,12 +151,14 @@ func set_enabled(on: bool) -> void:
 func _on_pet_changed() -> void:
 	_close_log_panel()
 	_close_persona_panel()
+	_tts_stop()
 	var on := _want_enabled()
 	set_enabled(on)
 	if on:
 		_announce()
 
 func _exit_tree() -> void:
+	_tts_stop()
 	LlmService.typing = false
 	_abort_pending_round()
 	if _ai_active:
@@ -319,29 +339,72 @@ func _build_log_panel() -> void:
 	_log_panel.add_child(vb)
 
 	var head := HBoxContainer.new()
-	head.add_theme_constant_override("separation", 8)
+	head.add_theme_constant_override("separation", 6)
 	vb.add_child(head)
 	var title := Label.new()
 	title.text = "聊天记录"
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title.clip_text = true
 	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	title.add_theme_font_override("font", font)
 	title.add_theme_font_size_override("font_size", 15)
 	title.add_theme_color_override("font_color", Color(0.62, 0.84, 1.0))
 	head.add_child(title)
-	# 字号切换：小 / 中 / 大（当前选中的按钮高亮）
-	for key in ["small", "medium", "large"]:
-		var sb_btn := _make_small_btn(str(LOG_FS_LABELS[key]), "聊天记录字号：" + str(LOG_FS_LABELS[key]), 34.0)
-		sb_btn.pressed.connect(_on_log_size_pressed.bind(key))
-		head.add_child(sb_btn)
-		_log_size_btns[key] = sb_btn
-	_style_log_size_btns()
-	_log_clear_btn = _make_small_btn("清空", "点两次清空全部聊天记录", 60.0)
+	# 字号：玩家自己加减（9~36），选择结果存在本地
+	_log_fs_dec_btn = _make_small_btn("A-", "减小聊天记录字号", 34.0)
+	_log_fs_dec_btn.pressed.connect(_on_log_font_step.bind(-1))
+	head.add_child(_log_fs_dec_btn)
+	_log_fs_val = Label.new()
+	_log_fs_val.text = str(_log_fs)
+	_log_fs_val.tooltip_text = "聊天记录字号（%d~%d）" % [LOG_FS_MIN, LOG_FS_MAX]
+	_log_fs_val.custom_minimum_size = Vector2(26.0, BTN_H)
+	_log_fs_val.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_log_fs_val.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_log_fs_val.add_theme_font_override("font", font)
+	_log_fs_val.add_theme_font_size_override("font_size", 13)
+	_log_fs_val.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0))
+	head.add_child(_log_fs_val)
+	_log_fs_inc_btn = _make_small_btn("A+", "增大聊天记录字号", 34.0)
+	_log_fs_inc_btn.pressed.connect(_on_log_font_step.bind(1))
+	head.add_child(_log_fs_inc_btn)
+	_log_clear_btn = _make_small_btn("清空", "点两次清空全部聊天记录", 56.0)
 	_log_clear_btn.pressed.connect(_on_log_clear_pressed)
 	head.add_child(_log_clear_btn)
 	var close_btn := _make_small_btn("关闭", "", 48.0)
 	close_btn.pressed.connect(_on_log_close_pressed)
 	head.add_child(close_btn)
+
+	# 朗读行：系统 TTS 开关 + 音色选择 + 停止；默认关闭，没有系统语音时全部不可用
+	var tts_row := HBoxContainer.new()
+	tts_row.add_theme_constant_override("separation", 6)
+	vb.add_child(tts_row)
+	_tts_btn = _make_small_btn("朗读：关", "开启后自动朗读宠物的回复（使用机器自带 TTS）", 92.0)
+	_tts_btn.pressed.connect(_on_tts_toggle_pressed)
+	tts_row.add_child(_tts_btn)
+	_tts_voice_opt = OptionButton.new()
+	_tts_voice_opt.focus_mode = Control.FOCUS_NONE
+	_tts_voice_opt.custom_minimum_size = Vector2(120.0, BTN_H)
+	_tts_voice_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_tts_voice_opt.clip_text = true
+	_tts_voice_opt.fit_to_longest_item = false
+	_tts_voice_opt.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_tts_voice_opt.add_theme_font_override("font", font)
+	_tts_voice_opt.add_theme_font_size_override("font_size", 12)
+	_tts_voice_opt.add_theme_stylebox_override("normal", _sb(Color(0.08, 0.12, 0.17, 0.84), Color(0.28, 0.38, 0.50, 0.90), 6.0, 6.0))
+	_tts_voice_opt.add_theme_stylebox_override("hover", _sb(Color(0.12, 0.20, 0.28, 0.94), Color(0.45, 0.68, 0.92, 0.95), 6.0, 6.0))
+	_tts_voice_opt.add_theme_stylebox_override("pressed", _sb(Color(0.16, 0.30, 0.44, 0.96), Color(0.62, 0.86, 1.0), 8.0, 6.0))
+	_tts_voice_opt.add_theme_stylebox_override("disabled", _sb(Color(0.07, 0.09, 0.12, 0.55), Color(0.20, 0.24, 0.30, 0.55), 6.0, 6.0))
+	_tts_voice_opt.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_tts_voice_opt.add_theme_color_override("font_color", Color(0.90, 0.96, 1.0))
+	_tts_voice_opt.add_theme_color_override("font_disabled_color", Color(0.50, 0.56, 0.64))
+	_tts_voice_opt.item_selected.connect(_on_tts_voice_selected)
+	tts_row.add_child(_tts_voice_opt)
+	_tts_replay_btn = _make_small_btn("重读", "重读最近一条宠物回复", 48.0)
+	_tts_replay_btn.pressed.connect(_on_tts_replay_pressed)
+	tts_row.add_child(_tts_replay_btn)
+	_tts_stop_btn = _make_small_btn("停止", "停止朗读", 48.0)
+	_tts_stop_btn.pressed.connect(_tts_stop)
+	tts_row.add_child(_tts_stop_btn)
 
 	_log_scroll = ScrollContainer.new()
 	_log_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -367,8 +430,10 @@ func _make_small_btn(label: String, tip: String, min_w: float) -> Button:
 	b.add_theme_stylebox_override("normal", _sb(Color(0.08, 0.12, 0.17, 0.84), Color(0.28, 0.38, 0.50, 0.90), 6.0, 6.0))
 	b.add_theme_stylebox_override("hover", _sb(Color(0.12, 0.20, 0.28, 0.94), Color(0.45, 0.68, 0.92, 0.95), 6.0, 6.0))
 	b.add_theme_stylebox_override("pressed", _sb(Color(0.16, 0.30, 0.44, 0.96), Color(0.62, 0.86, 1.0), 8.0, 6.0))
+	b.add_theme_stylebox_override("disabled", _sb(Color(0.07, 0.09, 0.12, 0.55), Color(0.20, 0.24, 0.30, 0.55), 6.0, 6.0))
 	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	b.add_theme_color_override("font_color", Color(0.90, 0.96, 1.0))
+	b.add_theme_color_override("font_disabled_color", Color(0.45, 0.50, 0.58))
 	return b
 
 func _sb(bg: Color, border: Color, mlr: float, radius: int) -> StyleBoxFlat:
@@ -423,8 +488,8 @@ func _layout_row() -> void:
 	if _log_panel != null and _log_open:
 		var pw := w
 		var avail := maxf(120.0, y - 16.0)
-		var ph := minf(avail, maxf(LOG_SCROLL_H + 62.0, size.y * 0.6))
-		_log_scroll.custom_minimum_size = Vector2(maxf(200.0, pw - 24.0), maxf(80.0, ph - 62.0))
+		var ph := minf(avail, maxf(LOG_SCROLL_H + LOG_PANEL_CHROME_H, size.y * 0.6))
+		_log_scroll.custom_minimum_size = Vector2(maxf(200.0, pw - 24.0), maxf(80.0, ph - LOG_PANEL_CHROME_H))
 		_log_panel.custom_minimum_size = Vector2(pw, 0.0)
 		_log_panel.size = Vector2(pw, ph)
 		_log_panel.position = Vector2(x, maxf(8.0, y - ph - 8.0))
@@ -539,6 +604,7 @@ func _start_generation(model_input: String, original_text: String) -> void:
 	_model_text = model_input
 	_ai_active = true
 	_ai_buf = ""
+	_tts_stop()
 	# 先把玩家这一句立刻记进聊天记录并落盘，再开始生成；回复完成后原地补上
 	_begin_log_round()
 	# 不设倒计时：状态一直显示到模型回答完，或者启动/推理失败为止
@@ -550,7 +616,8 @@ func _start_generation(model_input: String, original_text: String) -> void:
 	if "--debug-llm" in OS.get_cmdline_user_args():
 		print("[chat] 发送给模型：%s" % model_input)
 	# start 失败时 LlmService 会同步发出 failed 信号，由 _on_failed 结束等待；不做本地兜底回复
-	LlmService.start(prompt, MAX_TOKENS)
+	# max_tokens = -1：不限制输出长度，一直生成到模型自然结束（EOG）或上下文写满；不设时间上限
+	LlmService.start(prompt, AI_UNLIMITED_TOKENS)
 
 ## 千问3.5 沿用官方 ChatML：玩家给这只宠物写了人设就作为 system 消息带上（每轮都带，模型本身无跨轮状态），
 ## 没写人设则是裸聊天（只发玩家原话）；assistant 后空 think 块保持关闭思考模式，直接出正文
@@ -597,6 +664,8 @@ func _on_finished(text: String) -> void:
 		var pet := _pet()
 		if pet != null and pet.has_method("chat_finish"):
 			pet.chat_finish(final_text)
+		# 朗读开关打开时自动朗读宠物的完整回复（只读 AI 的回复，不读玩家的话）
+		_tts_speak(final_text)
 	else:
 		_end_no_reply("回复未通过校验：%s" % final_text)
 
@@ -663,7 +732,7 @@ func _is_punct_char(c: int) -> bool:
 
 ## 多语言回复校验：不限语种，只挡复读、模板标记、照抄提示词、连字乱码、残缺标点
 func _is_valid_reply_any(s: String, user_text: String) -> bool:
-	if s.length() < 2 or s.length() > MAX_REPLY_CHARS:
+	if s.length() < 2:
 		return false
 	var lower := s.to_lower().strip_edges()
 	var u_lower := user_text.to_lower().strip_edges()
@@ -928,7 +997,7 @@ func _update_pending_stream(clean: String) -> void:
 	var item: Dictionary = _log[_pending_idx]
 	if not bool(item.get("pending", false)):
 		return
-	item["a"] = clean.substr(0, MAX_REPLY_CHARS)
+	item["a"] = clean
 	if _log_open:
 		_update_pending_log_label()
 		var now := Time.get_ticks_msec()
@@ -945,7 +1014,7 @@ func _sync_pending_from_stream() -> void:
 		return
 	var clean := _visible_stream_clean()
 	if clean != "":
-		item["a"] = clean.substr(0, MAX_REPLY_CHARS)
+		item["a"] = clean
 
 ## 只改聊天记录面板里最后一条的宠物回复文字，不重建列表
 func _update_pending_log_label() -> void:
@@ -974,7 +1043,7 @@ func _finalize_pending_round(reply: String) -> void:
 	var item: Dictionary = _log[_pending_idx]
 	var a := reply.strip_edges()
 	if a != "":
-		item["a"] = a.substr(0, MAX_REPLY_CHARS)
+		item["a"] = a
 	item.erase("pending")
 	_pending_idx = -1
 	_save_log()
@@ -1001,7 +1070,7 @@ func _record_round(reply: String) -> void:
 		"t": int(Time.get_unix_time_from_system()),
 		"pet": str(PetService.pet_id),
 		"u": u.substr(0, 120),
-		"a": a.substr(0, MAX_REPLY_CHARS),
+		"a": a,
 	})
 	while _log.size() > LOG_MAX_ROUNDS:
 		_log.pop_front()
@@ -1037,7 +1106,7 @@ func _load_log() -> void:
 			"t": int(it.get("t", 0)),
 			"pet": str(it.get("pet", "dog")),
 			"u": u.substr(0, 120),
-			"a": a.substr(0, MAX_REPLY_CHARS),
+			"a": a,
 		})
 	while _log.size() > LOG_MAX_ROUNDS:
 		_log.pop_front()
@@ -1062,8 +1131,11 @@ func _on_log_pressed() -> void:
 	_sync_pending_from_stream()
 	if _pending_idx >= 0:
 		_save_log()
+	# 系统 TTS 引擎可能延迟就绪：每次打开面板重新探测一次语音列表
+	_refresh_tts_voices()
 	_log_open = true
-	_style_log_size_btns()
+	_sync_log_font_controls()
+	_sync_tts_controls()
 	_refresh_log_panel(true)
 	if _log_panel != null:
 		_log_panel.visible = true
@@ -1093,7 +1165,7 @@ func _refresh_log_panel(to_bottom: bool = false) -> void:
 		empty.text = "还没有聊天记录，去和宠物说句话吧。"
 		empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		empty.add_theme_font_override("font", font)
-		empty.add_theme_font_size_override("font_size", 13)
+		empty.add_theme_font_size_override("font_size", _log_fs)
 		empty.add_theme_color_override("font_color", Color(0.60, 0.68, 0.78))
 		_log_list.add_child(empty)
 	else:
@@ -1111,7 +1183,7 @@ func _scroll_log_to_bottom() -> void:
 		if bar != null:
 			_log_scroll.scroll_vertical = int(bar.max_value)
 
-## 一轮对话：上面“你：…”，下面“{宠物名}：…”
+## 一轮对话：上面“你：…”，下面“{宠物名}：…”（宠物回复可点击朗读）
 func _make_log_round(item: Dictionary) -> VBoxContainer:
 	var pet_id := str(item.get("pet", "dog"))
 	var info: Dictionary = PetData.PETS.get(pet_id, {})
@@ -1120,10 +1192,11 @@ func _make_log_round(item: Dictionary) -> VBoxContainer:
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	box.add_theme_constant_override("separation", 2)
 	box.add_child(_make_log_line("你：" + str(item.get("u", "")), Color(0.80, 0.90, 1.0), _log_fit_w()))
-	var reply := str(item.get("a", "")).strip_edges()
-	if reply == "":
-		reply = "…" if bool(item.get("pending", false)) else "（未回复）"
-	box.add_child(_make_log_line(pet_name + "：" + reply, Color(0.84, 0.88, 0.94), _log_fit_w()))
+	var actual := str(item.get("a", "")).strip_edges()
+	var shown := actual
+	if shown == "":
+		shown = "…" if bool(item.get("pending", false)) else "（未回复）"
+	box.add_child(_make_log_line(pet_name + "：" + shown, Color(0.84, 0.88, 0.94), _log_fit_w()))
 	return box
 
 func _log_fit_w() -> float:
@@ -1147,20 +1220,17 @@ func _make_log_line(text: String, col: Color, wrap_w: float) -> Label:
 	lb.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	lb.custom_minimum_size = Vector2(wrap_w, 0.0)
 	lb.add_theme_font_override("font", font)
-	lb.add_theme_font_size_override("font_size", _log_font_size())
+	lb.add_theme_font_size_override("font_size", _log_fs)
 	lb.add_theme_color_override("font_color", col)
 	return lb
 
 func _log_font_size() -> int:
-	match _log_fs_key:
-		"medium":
-			return LOG_FS_MEDIUM
-		"large":
-			return LOG_FS_LARGE
-	return LOG_FS_SMALL
+	return _log_fs
 
 func _load_log_prefs() -> void:
-	_log_fs_key = "small"
+	_log_fs = LOG_FS_DEFAULT
+	_tts_want_enabled = false
+	_tts_voice_id = ""
 	if not FileAccess.file_exists(LOG_FS_PATH):
 		return
 	var f := FileAccess.open(LOG_FS_PATH, FileAccess.READ)
@@ -1171,48 +1241,226 @@ func _load_log_prefs() -> void:
 	var j := JSON.new()
 	if j.parse(txt) != OK or typeof(j.data) != TYPE_DICTIONARY:
 		return
-	var k := str(j.data.get("log_font_size", "small"))
-	if LOG_FS_LABELS.has(k):
-		_log_fs_key = k
+	var d: Dictionary = j.data
+	var raw_fs = d.get("log_font_size", LOG_FS_DEFAULT)
+	if typeof(raw_fs) == TYPE_INT or typeof(raw_fs) == TYPE_FLOAT:
+		_log_fs = clampi(int(raw_fs), LOG_FS_MIN, LOG_FS_MAX)
+	elif typeof(raw_fs) == TYPE_STRING:
+		var k := str(raw_fs)
+		if LOG_FS_LEGACY.has(k):
+			_log_fs = int(LOG_FS_LEGACY[k])
+		elif k.is_valid_int():
+			_log_fs = clampi(int(k), LOG_FS_MIN, LOG_FS_MAX)
+	_tts_want_enabled = bool(d.get("tts_enabled", false))
+	_tts_voice_id = str(d.get("tts_voice", ""))
 
 func _save_log_prefs() -> void:
 	var f := FileAccess.open(LOG_FS_PATH, FileAccess.WRITE)
 	if f == null:
 		return
-	f.store_string(JSON.stringify({"version": 1, "log_font_size": _log_fs_key}))
+	f.store_string(JSON.stringify({
+		"version": 2,
+		"log_font_size": _log_fs,
+		"tts_enabled": _tts_want_enabled,
+		"tts_voice": _tts_voice_id,
+	}))
 	f.close()
 
-## 当前选中的字号按钮用亮色描边高亮，其余保持暗色
-func _style_log_size_btns() -> void:
-	for key in _log_size_btns.keys():
-		var b: Button = _log_size_btns[key]
-		if b == null:
-			continue
-		if key == _log_fs_key:
-			b.add_theme_stylebox_override("normal", _sb(Color(0.16, 0.30, 0.44, 0.96), Color(0.62, 0.86, 1.0, 0.95), 6.0, 6.0))
-			b.add_theme_color_override("font_color", Color(1.0, 0.98, 0.92))
-		else:
-			b.add_theme_stylebox_override("normal", _sb(Color(0.08, 0.12, 0.17, 0.84), Color(0.28, 0.38, 0.50, 0.90), 6.0, 6.0))
-			b.add_theme_color_override("font_color", Color(0.90, 0.96, 1.0))
+func _update_log_font_controls() -> void:
+	if _log_fs_val != null:
+		_log_fs_val.text = str(_log_fs)
+	if _log_fs_dec_btn != null:
+		_log_fs_dec_btn.disabled = _log_fs <= LOG_FS_MIN
+	if _log_fs_inc_btn != null:
+		_log_fs_inc_btn.disabled = _log_fs >= LOG_FS_MAX
 
-func _on_log_size_pressed(key: String) -> void:
-	if key == _log_fs_key:
+## 把当前字号同步到按钮状态和聊天记录里的每条文字（不重建列表）
+func _sync_log_font_controls() -> void:
+	_update_log_font_controls()
+	if _log_list == null:
 		return
-	_log_fs_key = key
+	for box in _log_list.get_children():
+		if box is VBoxContainer:
+			for lb in box.get_children():
+				if lb is Label:
+					lb.add_theme_font_size_override("font_size", _log_fs)
+		elif box is Label:
+			box.add_theme_font_size_override("font_size", _log_fs)
+
+func _log_scroll_at_bottom() -> bool:
+	if _log_scroll == null:
+		return true
+	var bar := _log_scroll.get_v_scroll_bar()
+	if bar == null:
+		return true
+	return bar.value >= maxf(0.0, bar.max_value - bar.page - 4.0)
+
+func _on_log_font_step(delta: int) -> void:
+	var fs := clampi(_log_fs + delta, LOG_FS_MIN, LOG_FS_MAX)
+	if fs == _log_fs:
+		return
+	var at_bottom := _log_scroll_at_bottom()
+	_log_fs = fs
 	_save_log_prefs()
-	_style_log_size_btns()
-	var fs := _log_font_size()
-	# 不重建列表，直接把现有每条记录的字号改掉，保留滚动位置后再滚到底部看效果
-	if _log_list != null:
-		for box in _log_list.get_children():
-			if box is VBoxContainer:
-				for lb in box.get_children():
-					if lb is Label:
-						lb.add_theme_font_size_override("font_size", fs)
-			elif box is Label:
-				box.add_theme_font_size_override("font_size", fs)
-	if _log_open:
+	_sync_log_font_controls()
+	if at_bottom and _log_open:
 		_scroll_log_to_bottom()
+
+# ---------- 聊天记录朗读：系统 TTS（默认关闭，没有可用语音时禁止开启） ----------
+
+func _refresh_tts_voices() -> void:
+	_tts_feature_ok = false
+	_tts_voices.clear()
+	_tts_available = false
+	if DisplayServer.has_feature(DisplayServer.FEATURE_TEXT_TO_SPEECH):
+		_tts_feature_ok = true
+		var raw = DisplayServer.tts_get_voices()
+		if typeof(raw) == TYPE_ARRAY:
+			for v in raw:
+				if typeof(v) != TYPE_DICTIONARY:
+					continue
+				var vid := str(v.get("id", ""))
+				if vid == "":
+					continue
+				_tts_voices.append({
+					"id": vid,
+					"name": str(v.get("name", vid)),
+					"language": str(v.get("language", "")),
+				})
+	_tts_available = _tts_voices.size() > 0
+	if _tts_available:
+		var found := false
+		for v in _tts_voices:
+			if str(v.get("id", "")) == _tts_voice_id:
+				found = true
+				break
+		if not found:
+			_tts_voice_id = _default_tts_voice_id()
+		_tts_enabled = _tts_want_enabled
+	else:
+		_tts_voice_id = ""
+		_tts_enabled = false
+	_sync_tts_controls()
+
+func _default_tts_voice_id() -> String:
+	for v in _tts_voices:
+		var lang := str(v.get("language", "")).to_lower()
+		if lang.begins_with("zh"):
+			return str(v.get("id", ""))
+	if _tts_voices.size() > 0:
+		return str(_tts_voices[0].get("id", ""))
+	return ""
+
+func _sync_tts_controls() -> void:
+	if _tts_btn == null:
+		return
+	if not _tts_available:
+		_tts_btn.disabled = true
+		_tts_btn.text = "朗读：无语音"
+		_tts_btn.tooltip_text = "这台设备没有可用的系统语音（TTS），无法开启朗读"
+		_tts_btn.add_theme_stylebox_override("normal", _sb(Color(0.07, 0.09, 0.12, 0.55), Color(0.20, 0.24, 0.30, 0.55), 6.0, 6.0))
+		_tts_btn.add_theme_color_override("font_color", Color(0.45, 0.50, 0.58))
+		if _tts_voice_opt != null:
+			_tts_voice_opt.clear()
+			_tts_voice_opt.add_item("无可用语音")
+			_tts_voice_opt.set_item_disabled(0, true)
+			_tts_voice_opt.select(0)
+			_tts_voice_opt.disabled = true
+			_tts_voice_opt.tooltip_text = "未检测到系统 TTS 语音"
+		if _tts_replay_btn != null:
+			_tts_replay_btn.disabled = true
+		if _tts_stop_btn != null:
+			_tts_stop_btn.disabled = true
+		return
+	_tts_btn.disabled = false
+	_tts_btn.text = "朗读：开" if _tts_enabled else "朗读：关"
+	_tts_btn.tooltip_text = "朗读已开启：宠物回复会自动朗读；可点“重读”再听最近一条" if _tts_enabled else "朗读已关闭：点击开启后自动朗读宠物的回复"
+	if _tts_enabled:
+		_tts_btn.add_theme_stylebox_override("normal", _sb(Color(0.16, 0.30, 0.44, 0.96), Color(0.62, 0.86, 1.0, 0.95), 6.0, 6.0))
+		_tts_btn.add_theme_color_override("font_color", Color(1.0, 0.98, 0.92))
+	else:
+		_tts_btn.add_theme_stylebox_override("normal", _sb(Color(0.08, 0.12, 0.17, 0.84), Color(0.28, 0.38, 0.50, 0.90), 6.0, 6.0))
+		_tts_btn.add_theme_color_override("font_color", Color(0.90, 0.96, 1.0))
+	if _tts_voice_opt != null:
+		_tts_voice_opt.clear()
+		var sel := 0
+		for i in _tts_voices.size():
+			var v: Dictionary = _tts_voices[i]
+			var vid := str(v.get("id", ""))
+			var nm := str(v.get("name", vid))
+			var lang := str(v.get("language", ""))
+			var label := nm if lang == "" else "%s (%s)" % [nm, lang]
+			_tts_voice_opt.add_item(label)
+			_tts_voice_opt.set_item_metadata(i, vid)
+			if vid == _tts_voice_id:
+				sel = i
+		_tts_voice_opt.select(sel)
+		_tts_voice_opt.disabled = false
+		_tts_voice_opt.tooltip_text = "选择朗读音色"
+	if _tts_replay_btn != null:
+		_tts_replay_btn.disabled = not _tts_enabled
+		_tts_replay_btn.tooltip_text = "重读最近一条宠物回复" if _tts_enabled else "打开朗读后可重读最近一条宠物回复"
+	if _tts_stop_btn != null:
+		_tts_stop_btn.disabled = false
+
+func _on_tts_toggle_pressed() -> void:
+	if not _tts_available:
+		return
+	_tts_want_enabled = not _tts_want_enabled
+	_tts_enabled = _tts_want_enabled
+	_save_log_prefs()
+	_sync_tts_controls()
+	if not _tts_enabled:
+		_tts_stop()
+
+func _on_tts_voice_selected(index: int) -> void:
+	if not _tts_available or _tts_voice_opt == null:
+		return
+	var vid := str(_tts_voice_opt.get_item_metadata(index))
+	if vid == "" or vid == _tts_voice_id:
+		return
+	_tts_voice_id = vid
+	_save_log_prefs()
+	_tts_stop()
+
+## 朗读一段 AI 回复（force=true 用于玩家点“重读”）
+func _tts_speak(text: String, force: bool = false) -> void:
+	if not _tts_available or not _tts_feature_ok:
+		return
+	if not _tts_enabled and not force:
+		return
+	var t := text.strip_edges()
+	if t == "":
+		return
+	if _tts_voice_id == "":
+		_tts_voice_id = _default_tts_voice_id()
+	if _tts_voice_id == "":
+		return
+	DisplayServer.tts_stop()
+	_tts_utt_id += 1
+	# volume=90，pitch=1.0，rate=1.0，interrupt=true：新回复会打断上一段未读完的朗读
+	DisplayServer.tts_speak(t, _tts_voice_id, 90, 1.0, 1.0, _tts_utt_id, true)
+	if "--debug-llm" in OS.get_cmdline_user_args():
+		print("[chat] TTS 开始朗读（%s）：%s" % [_tts_voice_id, t.substr(0, 40)])
+
+func _tts_stop() -> void:
+	_tts_utt_id += 1
+	if _tts_feature_ok:
+		DisplayServer.tts_stop()
+
+func _latest_log_reply() -> String:
+	for i in range(_log.size() - 1, -1, -1):
+		var a := str(_log[i].get("a", "")).strip_edges()
+		if a != "":
+			return a
+	return ""
+
+func _on_tts_replay_pressed() -> void:
+	if not _tts_available or not _tts_enabled:
+		return
+	var reply := _latest_log_reply()
+	if reply != "":
+		_tts_speak(reply, true)
 
 func _on_log_clear_pressed() -> void:
 	if _log_clear_armed <= 0.0:
@@ -1222,6 +1470,7 @@ func _on_log_clear_pressed() -> void:
 			_log_clear_btn.text = "再点一次清空"
 		return
 	_log_clear_armed = 0.0
+	_tts_stop()
 	_log.clear()
 	_save_log()
 	_refresh_log_panel()

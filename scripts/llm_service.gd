@@ -21,6 +21,8 @@ const MANIFEST_PATH := "res://data/component_ai.json"
 const LOG_PATH := "user://llm_debug.log"
 const N_CTX := 32768
 const N_THREADS := 4
+## 传给原生 generate 的 max_tokens：<= 0 表示不限制 token 数，一直生成到 EOG 或上下文写满
+const UNLIMITED_TOKENS := -1
 ## 模型约 533MB，不设 HTTPRequest 总超时（0=不限时），由玩家点击取消或网络错误结束
 const DL_TIMEOUT := 0.0
 const PROGRESS_INTERVAL := 0.1
@@ -346,6 +348,8 @@ func cancel_component_download() -> void:
 # ---------- 推理 ----------
 
 ## 开始一轮生成；返回是否成功启动（同一时间只保留最新请求）
+## max_tokens <= 0（UNLIMITED_TOKENS）表示不限制输出长度，直到模型自然结束（EOG）或上下文写满；
+## 不设回复时间上限，一直等到 finished / failed 信号
 func start(prompt: String, max_tokens: int = 40, temp: float = 0.7, top_p: float = 0.9, top_k: int = 40, repeat_penalty: float = 1.25) -> bool:
 	cancel()
 	_prepare_model()

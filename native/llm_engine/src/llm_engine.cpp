@@ -166,7 +166,8 @@ void LLMEngine::generate(const String &prompt, int max_tokens, float temp, float
 	_cancel.store(false);
 	_busy.store(true);
 	const std::string p = prompt.utf8().get_data();
-	_thread = std::thread(&LLMEngine::_worker, this, p, std::max(1, max_tokens), temp, top_p, std::max(1, top_k), repeat_penalty);
+	// max_tokens <= 0 表示不限制输出长度：一直生成到 EOG、上下文写满或被手动停止
+	_thread = std::thread(&LLMEngine::_worker, this, p, max_tokens, temp, top_p, std::max(1, top_k), repeat_penalty);
 }
 
 bool LLMEngine::is_busy() const {
@@ -236,8 +237,9 @@ void LLMEngine::_worker(std::string prompt, int max_tokens, float temp, float to
 	if (error.empty()) {
 		llama_memory_clear(llama_get_memory(_ctx), true);
 
-		// 超长时保留 BOS + 末尾 token，给生成留出空间
-		const int max_prompt = std::max(16, _n_ctx - max_tokens - 8);
+		// 超长时保留 BOS + 末尾 token，给生成留出空间；不限制输出时只预留极小的生成起点
+		const bool unlimited = max_tokens <= 0;
+		const int max_prompt = std::max(16, _n_ctx - (unlimited ? 8 : max_tokens) - (unlimited ? 0 : 8));
 		if ((int)tokens.size() > max_prompt) {
 			std::vector<llama_token> cut;
 			cut.reserve((size_t)max_prompt);
@@ -287,9 +289,15 @@ void LLMEngine::_worker(std::string prompt, int max_tokens, float temp, float to
 
 		// 4. 逐 token 生成
 		if (error.empty()) {
+			const bool unlimited = max_tokens <= 0;
+			const int limit = unlimited ? 0x7fffffff : max_tokens;
 			int32_t n_pos = n_prompt;
-			for (int i = 0; i < max_tokens; ++i) {
+			for (int i = 0; i < limit; ++i) {
 				if (_cancel.load()) {
+					break;
+				}
+				// 上下文写满：已经无法继续前推，正常结束并保留已生成的全部内容
+				if (n_pos >= _n_ctx) {
 					break;
 				}
 				const llama_token id = llama_sampler_sample(smpl, _ctx, -1);
@@ -300,7 +308,7 @@ void LLMEngine::_worker(std::string prompt, int max_tokens, float temp, float to
 				const int32_t np = llama_token_to_piece(vocab, id, buf, (int32_t)sizeof(buf), 0, true);
 				if (np > 0) {
 					pending.append(buf, (size_t)np);
-					// 不再遇到换行就停：讲故事等长回复可以跨段输出，直到自然结束或达到 max_tokens；
+					// 不再遇到换行就停：讲故事等长回复可以跨段输出，直到自然结束、手动停止或上下文写满；
 					// 换行/制表等控制符由 Godot 端显示时统一转成空格
 					const size_t ok = utf8_complete_bytes(pending);
 					if (ok > 0) {
@@ -308,7 +316,10 @@ void LLMEngine::_worker(std::string prompt, int max_tokens, float temp, float to
 						pending.erase(0, ok);
 					}
 				}
-				if (i == max_tokens - 1) {
+				if (!unlimited && i == limit - 1) {
+					break;
+				}
+				if (n_pos >= _n_ctx) {
 					break;
 				}
 				batch_set_tokens(batch, &id, 1, n_pos);
