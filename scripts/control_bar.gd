@@ -10,6 +10,7 @@ const AudioStore := preload("res://scripts/audio_store.gd")
 const PetData := preload("res://scripts/pet_service.gd")
 const PetScript := preload("res://scripts/pet.gd")
 const SponsorScript := preload("res://scripts/sponsor_stand.gd")
+const VocabOverlayScript := preload("res://scripts/vocab.gd")
 
 const TIMER_STEPS := [0, 5, 15, 30, 60]   # 分钟；0 = 关
 const BTN_H := 34.0
@@ -28,6 +29,7 @@ var btn_fav: Button
 var btn_power: Button
 var btn_ai: Button
 var chat: Control
+var vocab_overlay: Control
 var touch_pad: Control
 var tune_panel: Control
 var dl_overlay: Control
@@ -119,6 +121,15 @@ func _ready() -> void:
 	chat.set_script(load("res://scripts/npc_chat.gd"))
 	chat.size = size
 	add_child(chat)
+
+	# 星词汇叠加层：白噪音场景天空里的四颗词库星；单击词库星，屏幕上出现单词卡
+	# 透明层不挡摇杆/宠物聊天/底部按钮，只在自己的星和单词卡上拦截点击
+	vocab_overlay = Control.new()
+	vocab_overlay.name = "VocabOverlay"
+	vocab_overlay.set_script(VocabOverlayScript)
+	vocab_overlay.size = size
+	vocab_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(vocab_overlay)
 
 	# 场景宠物：挂到当前场景根节点（世界坐标层），125 个场景自动生效
 	_spawn_pet()
@@ -299,6 +310,8 @@ func _enter_power_saving() -> void:
 	if _power_saving:
 		return
 	_power_saving = true
+	if vocab_overlay != null and vocab_overlay.has_method("set_suppressed"):
+		vocab_overlay.call("set_suppressed", true)
 	# 后台下载/输入键盘先收掉，避免后台继续改场景或占着输入焦点
 	if dl_overlay != null and dl_overlay.visible:
 		_cancel_download()
@@ -405,6 +418,8 @@ func _exit_power_saving() -> void:
 		_power_sub.visible = false
 		_power_foot.visible = false
 		_power_exit.visible = false
+	if vocab_overlay != null and vocab_overlay.has_method("set_suppressed"):
+		vocab_overlay.call("set_suppressed", false)
 	_power_saving = false
 	OS.low_processor_usage_mode = _power_prev_low
 	OS.low_processor_usage_mode_sleep_usec = _power_prev_sleep
@@ -769,6 +784,9 @@ func _update_power_sub() -> void:
 ## 给 touch_pad 用：触点落在调音面板/弹幕输入框上、正在打字、或下载遮罩显示时不触发摇杆
 func blocks_touch(pos: Vector2) -> bool:
 	if _power_saving:
+		return true
+	# 单词卡打开时整层是模态的，不让摇杆/角色走动
+	if vocab_overlay != null and vocab_overlay.has_method("is_study_open") and bool(vocab_overlay.call("is_study_open")):
 		return true
 	# 顶部功能条区域让给按钮，不触发摇杆
 	if top_box != null and top_box.visible and top_box.get_global_rect().grow(6.0).has_point(pos):

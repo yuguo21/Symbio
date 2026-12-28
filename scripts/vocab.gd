@@ -1,12 +1,12 @@
 extends Control
-## 星词汇 · Word Sky
+## 星词汇 · Word Sky（白噪音场景内的透明叠加层，由 control_bar.gd 挂到 125 个场景）
 ## 夜空里有四颗 CEFR 词库星（A1 / A2 / B1 / B2）：
 ##  - 掌握一个词库的全部单词后，才解锁下一颗星
 ##  - 玩家越掌握一个词库，对应星星越亮
-##  - 点击星星进入单词卡：进度在单词上方，拇指向上=记住了（收进掌握词库，不再出现），向下=没记住（稍后再出现）
+##  - 单击词库星，就在当前白噪音场景的屏幕上出现单词卡（不离开当前场景）
+##  - 拇指向上=记住了（收进掌握词库，不再出现），向下=没记住（稍后再出现）
 ##  - 单词可用系统 TTS 朗读；按键/触摸都有反馈动画
 
-const MENU_SCENE := "res://menu.tscn"
 const VIEW_SKY := 0
 const VIEW_STUDY := 1
 const FEEDBACK_DUR := 0.58
@@ -62,7 +62,8 @@ var _debug_shot := ""
 var _debug_wait := 0.8
 
 func _ready() -> void:
-	mouse_filter = Control.MOUSE_FILTER_STOP
+	# 透明叠加层：不挡白噪音场景的摇杆、按钮、宠物聊天；只拦截落在词库星/单词卡上的点击
+	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var vs := get_viewport_rect().size
 	W = vs.x
 	H = vs.y
@@ -72,6 +73,23 @@ func _ready() -> void:
 	_parse_debug_args()
 	if _debug_shot != "":
 		_run_debug_shot()
+
+func _exit_tree() -> void:
+	_tts_stop()
+
+## 省电模式等需要临时收起星词汇叠加层；恢复时回到星空
+func set_suppressed(on: bool) -> void:
+	if on:
+		_tts_stop()
+		if _view == VIEW_STUDY:
+			_go_back()
+		visible = false
+	else:
+		visible = true
+
+## 单词卡打开中（需要挡住摇杆和底部按钮）
+func is_study_open() -> bool:
+	return _view == VIEW_STUDY
 
 func _build_fonts() -> void:
 	font = SystemFont.new()
@@ -172,6 +190,8 @@ func _run_debug_shot() -> void:
 	get_tree().quit()
 
 func _process(dt: float) -> void:
+	if not visible:
+		return
 	_anim_t += dt
 	_view_t = minf(1.0, _view_t + dt / 0.32)
 	_word_t = minf(1.0, _word_t + dt / 0.30)
@@ -263,35 +283,42 @@ func _tts_stop() -> void:
 # ---------- 交互与状态 ----------
 
 func _input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_ESCAPE:
-			_go_back()
+	if not visible:
 		return
+	if event is InputEventKey and event.pressed and not event.echo:
+		# 单词卡打开时，Esc 只退回星空；星空状态下不拦 Esc，让场景照常回主菜单
+		if event.keycode == KEY_ESCAPE and _view == VIEW_STUDY:
+			_go_back()
+			get_viewport().set_input_as_handled()
+		return
+	var pos := Vector2.ZERO
+	var tap := false
 	if event is InputEventScreenTouch and event.pressed:
-		_handle_tap(event.position)
+		pos = event.position
+		tap = true
 	elif event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 		if not DisplayServer.is_touchscreen_available():
-			_handle_tap(event.position)
+			pos = event.position
+			tap = true
+	if tap and _handle_tap(pos):
+		get_viewport().set_input_as_handled()
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
-		_go_back()
+		if _view == VIEW_STUDY:
+			_go_back()
 
-func _handle_tap(pos: Vector2) -> void:
-	if _feedback != "":
-		return
-	var back := _back_rect()
-	if back.has_point(pos):
-		_go_back()
-		return
+## 返回 true 表示这次点击被星词汇处理掉（不再传给摇杆 / 宠物 / 按钮）
+func _handle_tap(pos: Vector2) -> bool:
 	if _view == VIEW_SKY:
+		if _feedback != "":
+			return true
 		for i in VocabService.level_count():
 			var c := _star_pos(i)
-			if pos.distance_to(c) <= 74.0:
+			if pos.distance_to(c) <= 76.0:
 				if VocabService.is_unlocked(i):
 					_open_level(i)
 				else:
-					var prev_id := VocabService.level_id(i - 1) if i > 0 else ""
 					var prev_title := ""
 					if i > 0 and i - 1 < VocabService.levels.size():
 						prev_title = str(VocabService.levels[i - 1]["title"])
@@ -299,31 +326,36 @@ func _handle_tap(pos: Vector2) -> void:
 					_pressed_btn = "star_locked"
 					_press_t = 0.0
 					_toast_t = 0.0
-				return
-		return
-	# 学习视图
+				return true
+		return false
+	# 学习视图（单词卡）：整层是模态的，任何点击都不传给底下的场景
+	if _feedback != "":
+		return true
+	var back := _back_rect()
+	if back.has_point(pos):
+		_go_back()
+		return true
 	if _is_complete_view():
 		if _complete_primary_rect().has_point(pos):
 			if _next_level_index() >= 0:
 				_open_level(_next_level_index())
 			else:
 				_go_back()
-			return
-		if _complete_secondary_rect().has_point(pos):
+		elif _complete_secondary_rect().has_point(pos):
 			_go_back()
-			return
-		return
+		return true
 	if _tts_rect().has_point(pos):
 		_pressed_btn = "tts"
 		_press_t = 0.0
 		_speak_current()
-		return
+		return true
 	if _thumb_rect(true).has_point(pos):
 		_press_thumb(true)
-		return
+		return true
 	if _thumb_rect(false).has_point(pos):
 		_press_thumb(false)
-		return
+		return true
+	return true
 
 func _go_back() -> void:
 	if _view == VIEW_STUDY:
@@ -332,9 +364,8 @@ func _go_back() -> void:
 		_particles.clear()
 		_view = VIEW_SKY
 		_view_t = 0.0
-	else:
-		_tts_stop()
-		get_tree().change_scene_to_file(MENU_SCENE)
+		_toast_t = 9.0
+		queue_redraw()
 
 func _open_level(idx: int) -> void:
 	if idx < 0 or idx >= VocabService.level_count():
@@ -436,20 +467,23 @@ func _update_particles(dt: float) -> void:
 
 # ---------- 布局 ----------
 
+func _sky_scale() -> float:
+	return clampf(H / 1280.0, 0.82, 1.35)
+
 func _star_pos(i: int) -> Vector2:
-	var top := 292.0
-	var bottom := H - 336.0
-	var row1 := top + (bottom - top) * 0.24
-	var row2 := top + (bottom - top) * 0.72
+	# 白噪音场景的白昼/夜空上半区：避开左上 HUD、右上功能条和地平线
+	var s := _sky_scale()
+	var row1 := 238.0 * s
+	var row2 := 420.0 * s
 	match i:
 		0:
 			return Vector2(W * 0.25, row1)
 		1:
 			return Vector2(W * 0.75, row1)
 		2:
-			return Vector2(W * 0.27, row2)
+			return Vector2(W * 0.25, row2)
 		_:
-			return Vector2(W * 0.73, row2)
+			return Vector2(W * 0.75, row2)
 
 func _back_rect() -> Rect2:
 	return Rect2(22.0, 30.0, 114.0, 48.0)
@@ -490,10 +524,12 @@ func _feedback_shake_x() -> float:
 
 func _draw() -> void:
 	var t := _anim_t
-	_draw_background(t)
 	if _view == VIEW_SKY:
+		# 星空视图是透明的：直接叠在白噪音场景的天空上
 		_draw_sky_view(t)
 	else:
+		# 单词卡视图：半透明暗幕保留一点白噪音场景的氛围，同时让卡片清晰可读
+		draw_rect(Rect2(0.0, 0.0, W, H), Color(0.012, 0.022, 0.045, 0.90), true)
 		_draw_study_view(t)
 
 func _draw_glow(center: Vector2, radius: float, color: Color) -> void:
@@ -551,6 +587,15 @@ func _draw_text_center(f: Font, text: String, cx: float, baseline_y: float, fs: 
 	draw_string(f, Vector2(cx - tw * 0.5, baseline_y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, col)
 	return tw
 
+## 叠在白噪音场景上的文字：加一层很淡的深色描影，保证在浅色/复杂天空上也清晰
+func _draw_text_center_shadow(f: Font, text: String, cx: float, baseline_y: float, fs: int, col: Color, shadow_a: float = 0.62) -> float:
+	var tw := f.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+	var sc := Color(0.008, 0.014, 0.03, clampf(col.a * shadow_a, 0.0, 0.85))
+	draw_string(f, Vector2(cx - tw * 0.5 + 1.0, baseline_y + 1.6), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, sc)
+	draw_string(f, Vector2(cx - tw * 0.5 - 1.0, baseline_y + 0.6), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, sc)
+	draw_string(f, Vector2(cx - tw * 0.5, baseline_y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, col)
+	return tw
+
 func _star_points(center: Vector2, outer: float, inner: float, points: int = 5, rot: float = -PI * 0.5) -> PackedVector2Array:
 	var pts := PackedVector2Array()
 	for i in points * 2:
@@ -563,15 +608,12 @@ func _draw_sky_view(t: float) -> void:
 	var rv := clampf(_view_t, 0.0, 1.0)
 	var e := rv * rv * (3.0 - 2.0 * rv)
 	var yo := (1.0 - e) * 16.0
+	var s := _sky_scale()
 
-	# 返回菜单
-	_draw_back_pill("‹ 菜单")
-
-	# 标题区
-	_draw_text_center(font, "S Y M B I O   ·   W O R D   S K Y", W * 0.5, 112.0 + yo, 12, Color(0.80, 0.72, 0.58, 0.86))
-	_draw_text_center(title_font, "星词汇", W * 0.5, 170.0 + yo, 52, Color(0.985, 0.955, 0.885, 0.98))
-	var breath := 0.72 + 0.16 * sin(t * 0.8)
-	_draw_text_center(font, "每掌握一个单词，夜空里的星就会亮一点", W * 0.5, 208.0 + yo, 15, Color(0.70, 0.79, 0.92, breath))
+	# 顶部提示：直接叠在白噪音场景的天空上，不挡左上 HUD 与右上功能按钮
+	var hy := maxf(152.0, 166.0 * s)
+	var breath := 0.78 + 0.12 * sin(t * 0.8)
+	_draw_text_center_shadow(font, "✦  星 词 汇  ·  点 击 词 库 星 开 始 背 单 词  ✦", W * 0.5, hy + yo, 14, Color(0.98, 0.92, 0.80, breath))
 
 	# 星座连线
 	var pts: Array = []
@@ -582,33 +624,20 @@ func _draw_sky_view(t: float) -> void:
 		for ln in links:
 			var a: Vector2 = pts[int(ln[0])]
 			var b: Vector2 = pts[int(ln[1])]
-			draw_line(a + Vector2(0.0, yo), b + Vector2(0.0, yo), Color(0.70, 0.78, 0.95, 0.10 + 0.035 * sin(t * 0.7)), 1.2, true)
+			draw_line(a + Vector2(0.0, yo), b + Vector2(0.0, yo), Color(0.78, 0.85, 1.0, 0.14 + 0.045 * sin(t * 0.7)), 1.2, true)
 
 	for i in VocabService.level_count():
 		_draw_level_star(i, t, yo, e)
 
-	# 底部总进度与提示
-	var pr := Rect2(42.0, H - 252.0, W - 84.0, 154.0)
-	_draw_round(pr, Color(0.045, 0.068, 0.118, 0.80), Color(0.76, 0.83, 0.95, 0.14), 22, 1)
-	var all_m := VocabService.total_all_mastered()
-	var all_t := VocabService.total_all_words()
-	var pct := 0.0 if all_t <= 0 else float(all_m) / float(all_t)
-	draw_string(font, Vector2(pr.position.x + 24.0, pr.position.y + 38.0), "词汇星座进度", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.94, 0.84, 0.66, 0.92))
-	var cnt := "已掌握 %d / %d" % [all_m, all_t]
-	var cw := font.get_string_size(cnt, HORIZONTAL_ALIGNMENT_LEFT, -1, 14).x
-	draw_string(font, Vector2(pr.end.x - 24.0 - cw, pr.position.y + 38.0), cnt, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(0.82, 0.88, 0.96, 0.88))
-	var bar := Rect2(pr.position.x + 24.0, pr.position.y + 52.0, pr.size.x - 48.0, 9.0)
-	_draw_round(bar, Color(0.60, 0.70, 0.86, 0.13), Color(0, 0, 0, 0), 4, 0)
-	if pct > 0.0:
-		_draw_round(Rect2(bar.position.x, bar.position.y, maxf(9.0, bar.size.x * pct), bar.size.y), Color(0.96, 0.82, 0.58, 0.94), Color(0, 0, 0, 0), 4, 0)
-		_draw_glow(Vector2(bar.position.x + maxf(9.0, bar.size.x * pct), bar.position.y + 4.5), 14.0, Color(1.0, 0.86, 0.60, 0.55))
-	var hint := "点击星星开始背单词 · 完全掌握一个词库后解锁下一颗星"
-	var hint_col := Color(0.62, 0.71, 0.84, 0.86)
+	# 未解锁提示（点击锁定星时短暂显示在星图下方）
 	if _toast_t < 3.2 and _toast_text != "":
 		var fade := clampf(minf(_toast_t / 0.18, (3.2 - _toast_t) / 0.35), 0.0, 1.0)
-		hint = _toast_text
-		hint_col = Color(_toast_color.r, _toast_color.g, _toast_color.b, 0.95 * fade)
-	_draw_text_center(font, hint, W * 0.5, pr.position.y + 108.0, 13, hint_col)
+		var ty := _star_pos(2).y + 166.0 + yo
+		var msg := _toast_text
+		var tw := font.get_string_size(msg, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+		var chip := Rect2(W * 0.5 - tw * 0.5 - 18.0, ty - 18.0, tw + 36.0, 30.0)
+		_draw_round(chip, Color(0.04, 0.06, 0.10, 0.78 * fade), Color(_toast_color.r, _toast_color.g, _toast_color.b, 0.55 * fade), 15, 1)
+		_draw_text_center(font, msg, W * 0.5, ty + 2.0, 13, Color(_toast_color.r, _toast_color.g, _toast_color.b, 0.96 * fade))
 
 func _draw_level_star(i: int, t: float, yo: float, rv: float) -> void:
 	if i < 0 or i >= VocabService.level_count():
@@ -693,18 +722,20 @@ func _draw_star_labels(i: int, center: Vector2, accent: Color, p: float, unlocke
 	var id := str(lv["id"])
 	var stage := str(lv["stage"])
 	var title := "%s · %s" % [id, stage]
-	var title_col := Color(0.98, 0.95, 0.88, dim_alpha) if unlocked else Color(0.60, 0.68, 0.80, dim_alpha)
-	_draw_text_center(title_font, title, center.x, center.y + 91.0, 23, title_col)
+	var title_col := Color(0.98, 0.95, 0.88, dim_alpha) if unlocked else Color(0.76, 0.83, 0.94, dim_alpha)
+	# 标签后垫一层很淡的夜色，避免白噪音场景里的留言/夜景透上来影响辨认
+	_draw_round(Rect2(center.x - 108.0, center.y + 66.0, 216.0, 84.0), Color(0.02, 0.032, 0.06, 0.46 if unlocked else 0.34), Color(accent.r, accent.g, accent.b, 0.10), 18, 0)
+	_draw_text_center_shadow(title_font, title, center.x, center.y + 91.0, 23, title_col)
 	if not unlocked:
 		var need := "未解锁"
 		if i > 0:
 			need = "未解锁 · 先掌握 %s" % VocabService.level_id(i - 1)
-		_draw_text_center(font, need, center.x, center.y + 115.0, 13, Color(0.62, 0.70, 0.83, 0.72))
+		_draw_text_center_shadow(font, need, center.x, center.y + 115.0, 13, Color(0.74, 0.81, 0.92, 0.86))
 	else:
 		var cnt := "已掌握 %d / %d" % [VocabService.mastered_count(i), VocabService.total_words(i)]
-		var ccol := Color(accent.r, accent.g, accent.b, 0.94) if not full else Color(1.0, 0.90, 0.66, 0.98)
-		_draw_text_center(font, cnt, center.x, center.y + 115.0, 14, ccol)
-	_draw_text_center(font, str(lv["desc"]), center.x, center.y + 137.0, 12, Color(0.62, 0.71, 0.84, 0.74 if unlocked else 0.46))
+		var ccol := Color(accent.r, accent.g, accent.b, 0.98) if not full else Color(1.0, 0.90, 0.66, 0.98)
+		_draw_text_center_shadow(font, cnt, center.x, center.y + 115.0, 14, ccol)
+	_draw_text_center_shadow(font, str(lv["desc"]), center.x, center.y + 137.0, 12, Color(0.78, 0.85, 0.96, 0.86 if unlocked else 0.62))
 
 func _draw_back_pill(label: String) -> void:
 	var r := _back_rect()
@@ -731,7 +762,7 @@ func _draw_study_view(t: float) -> void:
 	var e := rv * rv * (3.0 - 2.0 * rv)
 	var yo := (1.0 - e) * 16.0
 
-	_draw_back_pill("‹ 星座")
+	_draw_back_pill("‹ 星空")
 	_draw_text_center(title_font, "%s · %s" % [id, stage], W * 0.5, 64.0 + yo, 23, Color(0.985, 0.955, 0.885, 0.98))
 	_draw_text_center(font, str(lv["desc"]), W * 0.5, 98.0 + yo, 13, Color(0.68, 0.77, 0.90, 0.88))
 
@@ -987,7 +1018,9 @@ func _draw_study_hint() -> void:
 	var hint := "点「朗读」听发音 · 拇指向上=记住了，向下=还没记住"
 	if _is_complete_view():
 		hint = "已全部掌握 · 下一颗词库星已为你点亮" if _next_level_index() >= 0 else "四颗词库星已全部点亮"
-	_draw_text_center(font, hint, W * 0.5, H - 56.0, 12, Color(0.60, 0.69, 0.82, 0.78))
+	# 放在拇指按钮下方，避开底部功能条和聊天输入行，也不和反馈飘字打架
+	var hy := _thumb_pos(true).y + 150.0
+	_draw_text_center(font, hint, W * 0.5, hy, 12, Color(0.66, 0.75, 0.88, 0.86))
 
 func _draw_complete_view(t: float, cr: Rect2, accent: Color, yo: float) -> void:
 	var cr2 := Rect2(cr.position.x, cr.position.y + yo, cr.size.x, cr.size.y)

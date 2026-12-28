@@ -7,11 +7,6 @@ const AudioStore := preload("res://scripts/audio_store.gd")
 
 const ITEMS := [
 	{
-		"title": "Word Sky · 星词汇",
-		"desc": "在夜空中点亮四颗 CEFR 词库星：A1 入门、A2 初级、B1 中级、B2 中高级；每掌握一个单词，对应的星星就会更亮一点",
-		"scene": "res://vocab.tscn",
-	},
-	{
 		"title": "Distant Thunder · 雨天漫步",
 		"desc": "从岩棚下走进瓢泼大雨，声音跟着雨势变；手电筒照出别人留在坐标上的字",
 		"scene": "res://main.tscn",
