@@ -11,3 +11,6 @@ build/
 *.bak
 # llama.cpp / godot-cpp 本地构建目录
 _llm_work/
+
+# Android Gradle 构建模板（每台机器从 Godot 导出模板安装，不进仓库）
+android/

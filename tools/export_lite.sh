@@ -17,6 +17,21 @@ export ANDROID_HOME="${ANDROID_HOME:-/home/user/android-sdk}"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export PATH="$JAVA_HOME/bin:$PATH"
 
+# Android 11+ 需要 AndroidManifest 里的 TTS_SERVICE queries 才能发现系统 TTS；
+# 这要求走 Godot 的 Gradle 自定义构建。首次构建时自动安装当前 Godot 版本的 Android 构建模板。
+if [ ! -d "$PROJECT/android/build" ]; then
+  template_version="$("$GODOT" --version 2>/dev/null | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+(\.[a-z]+[0-9]*)?).*/\1/' | head -n 1)"
+  template_zip="${XDG_DATA_HOME:-$HOME/.local/share}/godot/export_templates/$template_version/android_source.zip"
+  if [ ! -f "$template_zip" ]; then
+    echo "缺少 Android 构建模板：$template_zip（请在 Godot 编辑器中 项目 → 安装 Android 构建模板）" >&2
+    exit 1
+  fi
+  mkdir -p "$PROJECT/android/build"
+  unzip -q "$template_zip" -d "$PROJECT/android/build"
+  printf '%s\n' "$template_version" > "$PROJECT/android/.build_version"
+  : > "$PROJECT/android/build/.gdignore"
+fi
+
 # 读取 audio_packs.json 里的外部音频包列表和内置列表
 mapfile -t external < <(python3 - "$PROJECT/data/audio_packs.json" <<'PY'
 import json, sys

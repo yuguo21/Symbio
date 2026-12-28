@@ -12,6 +12,25 @@ $external = @($manifest.packs.PSObject.Properties.Name)
 $bundled = @($manifest.bundled)
 if ($external.Count -eq 0) { throw 'audio_packs.json 里没有外部音频包列表，请先运行 tools/build_audio_packs.py' }
 
+# Android 11+ 需要 AndroidManifest 里的 TTS_SERVICE queries 才能发现系统 TTS；
+# 这要求走 Godot 的 Gradle 自定义构建。首次构建时自动安装当前 Godot 版本的 Android 构建模板。
+if (-not (Test-Path -LiteralPath (Join-Path $Project 'android\build'))) {
+    $verLine = (& $Godot --version | Select-Object -First 1).Trim()
+    if ($verLine -notmatch '^(\d+\.\d+\.\d+(?:\.[a-z]+\d*)?)') {
+        throw "无法从 Godot 版本输出解析模板版本：$verLine"
+    }
+    $templateVer = $Matches[1]
+    $templateZip = Join-Path $env:APPDATA "Godot\export_templates\$templateVer\android_source.zip"
+    if (-not (Test-Path -LiteralPath $templateZip)) {
+        throw "缺少 Android 构建模板：$templateZip（请在 Godot 编辑器中 项目 → 安装 Android 构建模板）"
+    }
+    $buildDir = Join-Path $Project 'android\build'
+    New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+    Expand-Archive -LiteralPath $templateZip -DestinationPath $buildDir -Force
+    Set-Content -LiteralPath (Join-Path $Project 'android\.build_version') -Value $templateVer -Encoding ascii
+    New-Item -ItemType File -Force -Path (Join-Path $buildDir '.gdignore') | Out-Null
+}
+
 $stage = Join-Path (Split-Path $Project) '_audio_lite_excluded'
 if (Test-Path $stage) {
     $left = @(Get-ChildItem -LiteralPath $stage)
