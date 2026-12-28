@@ -785,9 +785,6 @@ func _update_power_sub() -> void:
 func blocks_touch(pos: Vector2) -> bool:
 	if _power_saving:
 		return true
-	# 单词卡打开时整层是模态的，不让摇杆/角色走动
-	if vocab_overlay != null and vocab_overlay.has_method("is_study_open") and bool(vocab_overlay.call("is_study_open")):
-		return true
 	# 顶部功能条区域让给按钮，不触发摇杆
 	if top_box != null and top_box.visible and top_box.get_global_rect().grow(6.0).has_point(pos):
 		return true

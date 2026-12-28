@@ -8,6 +8,7 @@ signal changed
 
 const SAVE_PATH := "user://vocab_progress.json"
 const VOCAB_DIR := "res://data/vocab/"
+const GROUP_SIZE := 15
 
 const LEVEL_DEFS := [
 	{
@@ -345,7 +346,7 @@ func get_cursor(level_index: int) -> int:
 	var id := str(levels[level_index]["id"])
 	return int(cursors.get(id, 0))
 
-func set_cursor(level_index: int, word_index: int) -> void:
+func set_cursor(level_index: int, word_index: int, save := false) -> void:
 	if level_index < 0 or level_index >= levels.size():
 		return
 	var id := str(levels[level_index]["id"])
@@ -354,6 +355,90 @@ func set_cursor(level_index: int, word_index: int) -> void:
 	if int(cursors.get(id, 0)) == c:
 		return
 	cursors[id] = c
+	if save:
+		_save_progress()
+
+# ---------- 分组（每组 15 个单词，进度只看当前组） ----------
+
+func group_count(level_index: int) -> int:
+	var t := total_words(level_index)
+	if t <= 0:
+		return 0
+	return int(ceil(float(t) / float(GROUP_SIZE)))
+
+func group_of_word(level_index: int, word_index: int) -> int:
+	var gc := group_count(level_index)
+	if gc <= 0:
+		return 0
+	return clampi(word_index / GROUP_SIZE, 0, gc - 1)
+
+## 返回 [start, end) 下标范围
+func group_range(level_index: int, group: int) -> Vector2i:
+	var t := total_words(level_index)
+	if t <= 0:
+		return Vector2i(0, 0)
+	var g := clampi(group, 0, maxi(0, group_count(level_index) - 1))
+	var s := g * GROUP_SIZE
+	var e := mini(t, s + GROUP_SIZE)
+	return Vector2i(s, e)
+
+func group_total(level_index: int, group: int) -> int:
+	var r := group_range(level_index, group)
+	return maxi(0, r.y - r.x)
+
+func group_mastered_count(level_index: int, group: int) -> int:
+	var r := group_range(level_index, group)
+	if r.y <= r.x or level_index < 0 or level_index >= levels.size():
+		return 0
+	var id := str(levels[level_index]["id"])
+	var set_dict: Dictionary = mastered.get(id, {})
+	var words: Array = levels[level_index]["words"]
+	var n := 0
+	for i in range(r.x, r.y):
+		if set_dict.has(str(words[i]["key"])):
+			n += 1
+	return n
+
+func group_progress_ratio(level_index: int, group: int) -> float:
+	var total := group_total(level_index, group)
+	if total <= 0:
+		return 0.0
+	return clampf(float(group_mastered_count(level_index, group)) / float(total), 0.0, 1.0)
+
+func is_group_complete(level_index: int, group: int) -> bool:
+	var total := group_total(level_index, group)
+	return total > 0 and group_mastered_count(level_index, group) >= total
+
+## 在指定组内从 start 开始环形找未掌握词（只在本组内找）
+func find_unmastered_in_group(level_index: int, group: int, start: int, include_start := true) -> int:
+	var r := group_range(level_index, group)
+	var n := r.y - r.x
+	if n <= 0:
+		return -1
+	var s := clampi(start, r.x, r.y - 1) - r.x
+	var begin := 0 if include_start else 1
+	for off in range(begin, n + begin):
+		var idx := r.x + posmod(s + off, n)
+		var w := get_word(level_index, idx)
+		if w.is_empty():
+			continue
+		if not is_mastered(level_index, str(w["key"])):
+			return idx
+	return -1
+
+## 从 group 的下一组开始环形找下一个还有未掌握词的组，返回该组第一个未掌握词
+func find_next_group_word(level_index: int, group: int) -> int:
+	var gc := group_count(level_index)
+	if gc <= 0:
+		return -1
+	var g := clampi(group, 0, gc - 1)
+	for step in range(1, gc + 1):
+		var gg := (g + step) % gc
+		var r := group_range(level_index, gg)
+		var idx := find_unmastered_in_group(level_index, gg, r.x, true)
+		if idx >= 0:
+			return idx
+	return -1
 
 ## 从 start 开始环形找一个未掌握的单词；include_start=true 时先看 start 本身
 func find_unmastered(level_index: int, start: int, include_start := true) -> int:
@@ -371,19 +456,20 @@ func find_unmastered(level_index: int, start: int, include_start := true) -> int
 			return idx
 	return -1
 
-## 让当前下标落在未掌握的词上；如果没有剩余返回 -1
+## 让当前下标落在当前组（或下一个未完成组）的未掌握词上；如果没有剩余返回 -1
 func ensure_cursor_word(level_index: int) -> int:
 	if level_index < 0 or level_index >= levels.size():
 		return -1
 	if remaining_count(level_index) <= 0:
 		return -1
-	var c := get_cursor(level_index)
-	var w := get_word(level_index, c)
-	if not w.is_empty() and not is_mastered(level_index, str(w["key"])):
-		return c
-	var nxt := find_unmastered(level_index, c, true)
-	if nxt >= 0:
-		cursors[str(levels[level_index]["id"])] = nxt
+	var total := total_words(level_index)
+	var c := clampi(get_cursor(level_index), 0, maxi(0, total - 1))
+	var g := group_of_word(level_index, c)
+	var nxt := find_unmastered_in_group(level_index, g, c, true)
+	if nxt < 0:
+		nxt = find_next_group_word(level_index, g)
+	if nxt >= 0 and nxt != get_cursor(level_index):
+		set_cursor(level_index, nxt, true)
 	return nxt
 
 ## 标记记住：写入已掌握单词库并立即落盘
@@ -401,26 +487,28 @@ func mark_mastered(level_index: int, word_key: String) -> bool:
 	changed.emit()
 	return true
 
-## 当前词答“没记住”：留在未掌握池里，移到下一个未掌握词并记住位置
+## 当前词答“没记住”：留在当前组的未掌握池里，移到本组下一个未掌握词并记住位置
 func advance_after_miss(level_index: int, current_index: int) -> int:
 	var t := total_words(level_index)
 	if t <= 0:
 		return -1
-	var nxt := find_unmastered(level_index, current_index, false)
+	var g := group_of_word(level_index, current_index)
+	var nxt := find_unmastered_in_group(level_index, g, current_index, false)
 	if nxt < 0:
-		nxt = find_unmastered(level_index, current_index, true)
+		nxt = find_unmastered_in_group(level_index, g, current_index, true)
 	if nxt >= 0:
-		var id := str(levels[level_index]["id"])
-		cursors[id] = nxt
-		_save_progress()
+		set_cursor(level_index, nxt, true)
 	return nxt
 
-## 当前词答“记住了”后取下一个未掌握词（可能返回 -1 表示全部掌握）
+## 当前词答“记住了”后取下一个未掌握词（先本组，后下一组；返回 -1 表示全部掌握）
 func advance_after_mastered(level_index: int, current_index: int) -> int:
-	var nxt := find_unmastered(level_index, current_index, false)
+	var t := total_words(level_index)
+	if t <= 0:
+		return -1
+	var g := group_of_word(level_index, current_index)
+	var nxt := find_unmastered_in_group(level_index, g, current_index, false)
+	if nxt < 0:
+		nxt = find_next_group_word(level_index, g)
 	if nxt >= 0:
-		var id := str(levels[level_index]["id"])
-		if int(cursors.get(id, -1)) != nxt:
-			cursors[id] = nxt
-			_save_progress()
+		set_cursor(level_index, nxt, true)
 	return nxt

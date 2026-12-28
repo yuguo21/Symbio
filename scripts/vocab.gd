@@ -3,7 +3,8 @@ extends Control
 ## 右侧功能按钮列下方竖排四颗小词库星：绿 A1 / 蓝 A2 / 紫 B1 / 黄 B2，不显示文字
 ## 单击词库星：屏幕上淡入淡出一条提示；已解锁时单词直接显示在当前场景里
 ## 单词视图只保留：单词上方的进度条、单词、朗读小喇叭、单词下方的大拇指
-## 拇指向上=记住了（收进掌握词库，不再出现），向下=没记住（稍后再出现），带反馈动画
+## 每 15 个单词一组，进度条只看当前组；一组掌握完放礼花庆祝，然后自动开始下一组
+## 拇指向上=记住了（收进掌握词库，不再出现），向下=没记住（留在本组稍后再出现），带反馈动画
 
 const VIEW_SKY := 0
 const VIEW_WORD := 1
@@ -45,6 +46,15 @@ var _star_pulse := 0.0
 var _toast_text := ""
 var _toast_t := 9.0
 var _toast_color := Color(1.0, 0.90, 0.62)
+
+## 一组 15 词掌握完后的礼花庆祝
+var _celebrating := false
+var _firework_t := 0.0
+var _firework_dur := 2.0
+var _firework_group := 0
+var _firework_level := 0
+var _firework_bursts: Array = []
+var _firework_rng := RandomNumberGenerator.new()
 
 var _tts_feature_ok := false
 var _tts_available := false
@@ -135,6 +145,13 @@ func _run_debug_shot() -> void:
 		if _debug_click == "up":
 			_press_thumb(true)
 			await get_tree().create_timer(0.18).timeout
+		elif _debug_click == "upgroup":
+			_press_thumb(true)
+			await get_tree().create_timer(0.60 + 0.55).timeout
+		elif _debug_click == "aftergroup":
+			_press_thumb(true)
+			await get_tree().create_timer(0.62).timeout
+			await get_tree().create_timer(_firework_dur + 0.30).timeout
 		elif _debug_click == "down":
 			_press_thumb(false)
 			await get_tree().create_timer(0.18).timeout
@@ -169,6 +186,12 @@ func _process(dt: float) -> void:
 	_toast_t += dt
 	if _star_pulse > 0.0:
 		_star_pulse = maxf(0.0, _star_pulse - dt * 1.2)
+	if _celebrating:
+		_firework_t += dt
+		if _firework_t >= _firework_dur:
+			_finish_celebration()
+		queue_redraw()
+		return
 	if _feedback != "":
 		_feedback_t += dt
 		_update_particles(dt)
@@ -280,6 +303,8 @@ func _notification(what: int) -> void:
 
 ## 返回 true 表示这次点击被星词汇处理掉（不再传给摇杆 / 宠物 / 按钮）
 func _handle_tap(pos: Vector2) -> bool:
+	if _celebrating:
+		return false
 	# 右侧词库星永远优先：单词显示中也能点星星切换或收起
 	var hit_star := -1
 	var best := STAR_HIT_R
@@ -350,10 +375,13 @@ func _open_level(idx: int) -> void:
 	_word_t = 0.0
 	var lv: Dictionary = VocabService.levels[idx]
 	var accent: Color = LEVEL_ACCENTS[idx % LEVEL_ACCENTS.size()]
-	_show_toast("%s · 已掌握 %d / %d" % [str(lv["title"]), VocabService.mastered_count(idx), VocabService.total_words(idx)], accent)
+	var grp := VocabService.group_of_word(idx, _word_index)
+	_show_toast("%s · 第 %d 组" % [str(lv["title"]), grp + 1], accent)
 
 func _close_word() -> void:
 	_tts_stop()
+	_celebrating = false
+	_firework_bursts.clear()
 	_feedback = ""
 	_particles.clear()
 	_view = VIEW_SKY
@@ -382,18 +410,14 @@ func _finish_feedback() -> void:
 	_pressed_btn = ""
 	_particles.clear()
 	if kind == "up":
+		var grp := VocabService.group_of_word(_level_index, _word_index)
+		if VocabService.is_group_complete(_level_index, grp):
+			# 这一组 15 个单词全部掌握：放礼花庆祝，动画结束后自动开始下一组
+			_start_celebration(_level_index, grp)
+			return
 		var nxt := VocabService.advance_after_mastered(_level_index, _word_index)
 		if nxt < 0:
-			# 当前词库全部掌握：收起单词，用淡入淡出提示解锁下一词库
-			var lv: Dictionary = VocabService.levels[_level_index]
-			var accent: Color = LEVEL_ACCENTS[_level_index % LEVEL_ACCENTS.size()]
-			var idx_done := _level_index
-			_close_word()
-			_star_pulse = 1.0
-			var msg := "%s 全部掌握！" % str(lv["title"])
-			if idx_done + 1 < VocabService.level_count():
-				msg += " %s 已解锁" % str(VocabService.levels[idx_done + 1]["title"])
-			_show_toast(msg, accent)
+			_start_celebration(_level_index, grp)
 			return
 		_word_index = nxt
 	elif kind == "down":
@@ -401,6 +425,100 @@ func _finish_feedback() -> void:
 		if nxt2 >= 0:
 			_word_index = nxt2
 	_word_t = 0.0
+
+# ---------- 一组结束的礼花庆祝 ----------
+
+func _start_celebration(level_idx: int, group_idx: int) -> void:
+	_tts_stop()
+	_celebrating = true
+	_firework_t = 0.0
+	_firework_level = level_idx
+	_firework_group = group_idx
+	_firework_bursts.clear()
+	_particles.clear()
+	_feedback = ""
+	_pressed_btn = ""
+	_star_pulse = 1.0
+	_firework_rng.seed = hash("%d:%d:%d" % [level_idx, group_idx, Time.get_ticks_msec()])
+	var accent: Color = LEVEL_ACCENTS[level_idx % LEVEL_ACCENTS.size()]
+	var palette: Array = [accent, Color(1.0, 0.86, 0.50), Color(1.0, 0.62, 0.55), Color(0.62, 0.92, 1.0), Color(0.92, 0.82, 1.0)]
+	var burst_count := 3
+	var last_end := 0.0
+	for bi in burst_count:
+		var delay := 0.06 + float(bi) * 0.40
+		var center := Vector2(
+			W * (0.24 + 0.52 * _firework_rng.randf()),
+			H * (0.20 + 0.16 * _firework_rng.randf())
+		)
+		var base_col: Color = palette[bi % palette.size()]
+		if bi > 0:
+			base_col = palette[(bi + 1 + _firework_rng.randi() % 2) % palette.size()]
+		var parts: Array = []
+		var cnt := 36 + (bi % 2) * 8
+		for pi in cnt:
+			var ang := TAU * float(pi) / float(cnt) + _firework_rng.randf_range(-0.09, 0.09)
+			var speed := _firework_rng.randf_range(105.0, 255.0)
+			var col := base_col
+			if pi % 3 == 0:
+				col = palette[_firework_rng.randi() % palette.size()]
+			var life := _firework_rng.randf_range(0.78, 1.32)
+			parts.append({
+				"vel": Vector2(cos(ang), sin(ang)) * speed,
+				"life": life,
+				"size": _firework_rng.randf_range(2.0, 4.6),
+				"col": col,
+				"twinkle": _firework_rng.randf() < 0.35,
+				"phase": _firework_rng.randf_range(0.0, TAU),
+			})
+			if life + delay > last_end:
+				last_end = life + delay
+		var launch_x := center.x + _firework_rng.randf_range(-W * 0.12, W * 0.12)
+		var launch_y := H * (0.58 + 0.07 * _firework_rng.randf())
+		_firework_bursts.append({
+			"delay": delay,
+			"center": center,
+			"launch": Vector2(clampf(launch_x, W * 0.12, W * 0.88), launch_y),
+			"launch_dur": 0.34,
+			"parts": parts,
+			"ring": bi % 2 == 0,
+		})
+	_firework_dur = last_end + 0.35
+	_show_toast("第 %d 组完成！" % (group_idx + 1), accent)
+
+func _finish_celebration() -> void:
+	if not _celebrating:
+		return
+	_celebrating = false
+	_firework_bursts.clear()
+	var lvl := _firework_level
+	var grp := _firework_group
+	if lvl < 0 or lvl >= VocabService.level_count():
+		_close_word()
+		return
+	var lv: Dictionary = VocabService.levels[lvl]
+	var accent: Color = LEVEL_ACCENTS[lvl % LEVEL_ACCENTS.size()]
+	if VocabService.is_complete(lvl):
+		_close_word()
+		_star_pulse = 1.0
+		var msg := "%s 全部掌握！" % str(lv["title"])
+		if lvl + 1 < VocabService.level_count():
+			msg += " %s 已解锁" % str(VocabService.levels[lvl + 1]["title"])
+		_show_toast(msg, accent)
+		return
+	var nxt := VocabService.find_next_group_word(lvl, grp)
+	if nxt < 0:
+		# 兜底：找整级里任意未掌握词
+		nxt = VocabService.find_unmastered(lvl, 0, true)
+	if nxt < 0:
+		_close_word()
+		return
+	_level_index = lvl
+	_word_index = nxt
+	VocabService.set_cursor(lvl, nxt, true)
+	_word_t = 0.0
+	_view_t = 1.0
+	var new_grp := VocabService.group_of_word(lvl, nxt)
+	_show_toast("%s · 第 %d 组" % [str(lv["title"]), new_grp + 1], accent)
 
 func _show_toast(text: String, color: Color) -> void:
 	_toast_text = text
@@ -614,8 +732,11 @@ func _draw_word_overlay(t: float) -> void:
 	var e := clampf(_view_t, 0.0, 1.0)
 	e = e * e * (3.0 - 2.0 * e)
 
-	# 单词上方：进度条（不显示任何数字文字）
+	# 单词上方：进度条（只看当前 15 词小组，不显示数字文字）
 	_draw_progress_bar(accent, e)
+	if _celebrating:
+		_draw_fireworks()
+		return
 
 	# 单词直接叠在场景里，带深色描影，保证在复杂背景上也清晰
 	var word_disp := str(w["word"])
@@ -650,13 +771,68 @@ func _draw_word_overlay(t: float) -> void:
 
 func _draw_progress_bar(accent: Color, alpha: float) -> void:
 	var r := _progress_bar_rect()
-	var p := VocabService.progress_ratio(_level_index)
+	var grp := VocabService.group_of_word(_level_index, _word_index)
+	var p := VocabService.group_progress_ratio(_level_index, grp)
 	_draw_round(Rect2(r.position.x - 3.0, r.position.y - 3.0, r.size.x + 6.0, r.size.y + 6.0), Color(0.0, 0.0, 0.0, 0.26 * alpha), Color(0, 0, 0, 0), 7, 0)
 	_draw_round(Rect2(r.position.x, r.position.y, r.size.x, r.size.y), Color(0.02, 0.03, 0.06, 0.56 * alpha), Color(0.88, 0.92, 1.0, 0.28 * alpha), 4, 1)
 	if p > 0.0:
 		var fw := maxf(r.size.y, r.size.x * p)
 		_draw_round(Rect2(r.position.x, r.position.y, fw, r.size.y), Color(accent.r, accent.g, accent.b, 0.96 * alpha), Color(0, 0, 0, 0), 4, 0)
 		_draw_glow(Vector2(r.position.x + fw, r.position.y + r.size.y * 0.5), 16.0 + 8.0 * _star_pulse, Color(accent.r, accent.g, accent.b, (0.55 + 0.25 * _star_pulse) * alpha))
+
+## 一组 15 词完成：三枚礼花依次升空绽放（纯绘制，不依赖外部素材）
+func _draw_fireworks() -> void:
+	var t := _firework_t
+	for b in _firework_bursts:
+		var delay := float(b["delay"])
+		var launch: Vector2 = b["launch"]
+		var center: Vector2 = b["center"]
+		var ld := float(b["launch_dur"])
+		var launch_start := delay - ld
+		if t >= launch_start and t < delay:
+			var k := clampf((t - launch_start) / ld, 0.0, 1.0)
+			var ke := 1.0 - pow(1.0 - k, 2.0)
+			var pos := launch.lerp(center, ke)
+			for j in 6:
+				var kk := clampf(ke - float(j) * 0.055, 0.0, 1.0)
+				var ppos := launch.lerp(center, kk)
+				draw_circle(ppos, 3.0 - 0.35 * float(j), Color(1.0, 0.88, 0.58, (0.72 - 0.10 * float(j)) * minf(1.0, k * 3.0)))
+			_draw_glow(pos, 28.0, Color(1.0, 0.86, 0.55, 0.55))
+			draw_circle(pos, 3.5, Color(1.0, 0.97, 0.88, 0.98))
+		var lt := t - delay
+		if lt < 0.0:
+			continue
+		# 爆开瞬间的中心闪光
+		if lt < 0.24:
+			var fa := 1.0 - lt / 0.24
+			_draw_glow(center, 90.0 + 65.0 * (lt / 0.24), Color(1.0, 0.94, 0.78, 0.55 * fa))
+		# 一圈向外扩散的光环
+		if bool(b["ring"]) and lt < 0.66:
+			var rk := clampf(lt / 0.66, 0.0, 1.0)
+			draw_arc(center, 10.0 + 105.0 * rk, 0.0, TAU, 48, Color(1.0, 0.92, 0.72, 0.38 * (1.0 - rk)), 2.0, true)
+		for p in b["parts"]:
+			var life := float(p["life"])
+			if lt >= life:
+				continue
+			var u := clampf(lt / life, 0.0, 1.0)
+			var vel: Vector2 = p["vel"]
+			var grav := Vector2(0.0, 54.0)
+			var pos := center + vel * lt + grav * 0.5 * lt * lt
+			var pt := maxf(0.0, lt - 0.085)
+			var prev := center + vel * pt + grav * 0.5 * pt * pt
+			var fade := pow(1.0 - u, 1.25)
+			var tw := 1.0
+			if bool(p["twinkle"]):
+				tw = 0.55 + 0.45 * sin(lt * 24.0 + float(p["phase"]))
+			var col: Color = p["col"]
+			var alpha := clampf(fade * tw, 0.0, 1.0)
+			if alpha <= 0.01:
+				continue
+			var sz := float(p["size"])
+			draw_line(prev, pos, Color(col.r, col.g, col.b, alpha * 0.55), maxf(1.0, sz * 0.8), true)
+			draw_circle(pos, sz * (0.55 + 0.45 * fade), Color(col.r, col.g, col.b, alpha))
+			if u < 0.25:
+				_draw_glow(pos, 10.0 + sz * 4.0, Color(col.r, col.g, col.b, alpha * 0.32))
 
 func _draw_tts_icon(accent: Color, alpha: float) -> void:
 	var c := _tts_center()
