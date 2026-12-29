@@ -139,7 +139,7 @@ var _readings_path := READINGS_PATH
 var _page := 0
 var _selected := -1
 
-# 解卦（把问题 + 卦签交给本地小模型，结果单独存于 divination_readings.json，不改动验卦簿）
+# 解卦（把问题 + 卦签交给本地小模型，结果单独存于 divination_readings.json；删除卦录时同步移除其解读）
 var _reading_open := false
 var _reading_entry: Dictionary = {}
 var _reading_key := ""
@@ -155,6 +155,7 @@ var _reading_follow := true
 var _reading_max_scroll := 0.0
 var _loading_t := 0.0
 var _download_prompt_open := false
+var _delete_prompt_open := false
 
 var _casting := false
 var _cast_t := 0.0
@@ -189,6 +190,8 @@ var _debug_dl_prompt := false
 var _debug_jie_press := false
 var _debug_jie_scroll := -1.0
 var _debug_prompt_test := false
+var _debug_del_prompt := false
+var _debug_del_confirm := false
 
 func _ready() -> void:
 	W = size.x if size.x > 1.0 else 720.0
@@ -389,6 +392,7 @@ func open() -> void:
 	modulate.a = 0.0
 	_reading_open = false
 	_download_prompt_open = false
+	_delete_prompt_open = false
 	_set_page_controls_visible(true)
 	if not _casting and not (_debug_demo and _nosave):
 		_load_book()
@@ -412,6 +416,7 @@ func close() -> void:
 		_close_reading()
 	_reading_open = false
 	_download_prompt_open = false
+	_delete_prompt_open = false
 	_set_page_controls_visible(true)
 	visible = false
 	set_process(false)
@@ -575,6 +580,10 @@ func _spawn_finish_burst() -> void:
 func _input(event: InputEvent) -> void:
 	if not visible:
 		return
+	if _delete_prompt_open:
+		if _handle_delete_prompt_input(event):
+			get_viewport().set_input_as_handled()
+		return
 	if _download_prompt_open:
 		if _handle_dl_prompt_input(event):
 			get_viewport().set_input_as_handled()
@@ -608,7 +617,9 @@ func _input(event: InputEvent) -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST and visible:
-		if _download_prompt_open:
+		if _delete_prompt_open:
+			_close_delete_prompt()
+		elif _download_prompt_open:
 			_close_download_prompt()
 		elif _reading_open:
 			_close_reading()
@@ -619,11 +630,18 @@ func _jie_btn_rect() -> Rect2:
 	var r := _ledger_rect
 	return Rect2(r.end.x - 16.0 - 62.0, r.position.y + 11.0, 62.0, 28.0)
 
+func _del_btn_rect() -> Rect2:
+	var jb := _jie_btn_rect()
+	return Rect2(jb.position.x - 8.0 - 62.0, jb.position.y, 62.0, jb.size.y)
+
 func _handle_ledger_tap(pos: Vector2) -> bool:
 	if _casting:
 		return _ledger_rect.has_point(pos)
 	if not _ledger_rect.has_point(pos):
 		return false
+	if _del_btn_rect().has_point(pos):
+		_on_del_pressed()
+		return true
 	if _jie_btn_rect().has_point(pos):
 		_on_jie_pressed()
 		return true
@@ -673,6 +691,18 @@ func _dl_prompt_geom() -> Dictionary:
 	return {
 		"panel": pr,
 		"go": Rect2(pr.position.x + 24.0, by, bw, 46.0),
+		"cancel": Rect2(pr.end.x - 24.0 - bw, by, bw, 46.0),
+	}
+
+func _delete_prompt_geom() -> Dictionary:
+	var pw := minf(540.0, W - 64.0)
+	var ph := 356.0
+	var pr := Rect2((W - pw) * 0.5, maxf(90.0, (H - ph) * 0.5 - 10.0), pw, ph)
+	var bw := minf(176.0, (pw - 72.0) * 0.5)
+	var by := pr.end.y - 68.0
+	return {
+		"panel": pr,
+		"delete": Rect2(pr.position.x + 24.0, by, bw, 46.0),
 		"cancel": Rect2(pr.end.x - 24.0 - bw, by, bw, 46.0),
 	}
 
@@ -787,6 +817,31 @@ func _handle_dl_prompt_input(event: InputEvent) -> bool:
 		_close_download_prompt()
 	return true
 
+func _handle_delete_prompt_input(event: InputEvent) -> bool:
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_ESCAPE:
+			_close_delete_prompt()
+			return true
+		return false
+	var pos := Vector2.ZERO
+	var tap := false
+	if event is InputEventScreenTouch and event.pressed:
+		pos = event.position
+		tap = true
+	elif event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		if DisplayServer.is_touchscreen_available():
+			return true
+		pos = event.position
+		tap = true
+	if not tap:
+		return true
+	var g := _delete_prompt_geom()
+	if (g["delete"] as Rect2).has_point(pos):
+		_confirm_delete_entry()
+	elif (g["cancel"] as Rect2).has_point(pos) or not (g["panel"] as Rect2).has_point(pos):
+		_close_delete_prompt()
+	return true
+
 # ---------- 验卦簿存取 ----------
 
 func _load_book() -> void:
@@ -864,6 +919,53 @@ func _save_readings() -> void:
 	var f := FileAccess.open(_readings_path, FileAccess.WRITE)
 	if f != null:
 		f.store_string(JSON.stringify({"version": 1, "readings": _readings}, "\t"))
+
+func _on_del_pressed() -> void:
+	if _casting:
+		return
+	if _selected < 0 or _selected >= _entries.size():
+		return
+	_delete_prompt_open = true
+	if line_edit != null:
+		line_edit.release_focus()
+	if get_viewport() != null:
+		get_viewport().gui_release_focus()
+	if OS.has_feature("mobile"):
+		DisplayServer.virtual_keyboard_hide()
+	_set_page_controls_visible(false)
+	queue_redraw()
+
+func _close_delete_prompt() -> void:
+	if not _delete_prompt_open:
+		return
+	_delete_prompt_open = false
+	_set_page_controls_visible(not _reading_open and not _download_prompt_open)
+	queue_redraw()
+
+## 确认删去选中的这一卦：同时移除它的解卦缓存，并修正选中项与页码
+func _confirm_delete_entry() -> void:
+	if _casting or _selected < 0 or _selected >= _entries.size():
+		_delete_prompt_open = false
+		_set_page_controls_visible(not _reading_open and not _download_prompt_open)
+		queue_redraw()
+		return
+	var e: Dictionary = _entries[_selected]
+	var k := _entry_key(e)
+	if _reading_key == k and LlmService.busy_owner() == "divination":
+		LlmService.cancel_if_owner("divination")
+	_entries.remove_at(_selected)
+	_readings.erase(k)
+	_save_book()
+	_save_readings()
+	_delete_prompt_open = false
+	if _entries.is_empty():
+		_selected = -1
+		_page = 0
+	else:
+		_selected = mini(_selected, _entries.size() - 1)
+		_page = clampi(int(floor(float(_selected) / float(PAGE_ROWS))), 0, _page_count() - 1)
+	_set_page_controls_visible(not _reading_open and not _download_prompt_open)
+	queue_redraw()
 
 func _on_jie_pressed() -> void:
 	if _casting:
@@ -1389,6 +1491,8 @@ func _parse_debug_args() -> void:
 			_debug_cast_hold = maxf(0.05, float(a.substr("--divine-cast-hold:".length())))
 		elif a.begins_with("--divine-book:"):
 			_book_path = "user://" + a.substr("--divine-book:".length())
+		elif a.begins_with("--divine-readings:"):
+			_readings_path = "user://" + a.substr("--divine-readings:".length())
 		elif a == "--divine-click-btn":
 			_debug_click_btn = true
 		elif a == "--divine-jie-demo":
@@ -1401,6 +1505,10 @@ func _parse_debug_args() -> void:
 			_debug_jie_press = true
 		elif a == "--divine-prompt-test":
 			_debug_prompt_test = true
+		elif a == "--divine-del-prompt":
+			_debug_del_prompt = true
+		elif a == "--divine-del-confirm":
+			_debug_del_confirm = true
 		elif a.begins_with("--divine-jie-scroll:"):
 			_debug_jie_scroll = maxf(0.0, float(a.substr("--divine-jie-scroll:".length())))
 		elif a.begins_with("--divine-tap:"):
@@ -1423,7 +1531,7 @@ func _debug_push_tap(pos: Vector2) -> void:
 	get_viewport().push_input(ev2, true)
 
 func _debug_maybe_start() -> void:
-	var has_jie_dbg := _debug_reading_demo or _debug_reading_loading or _debug_dl_prompt or _debug_jie_press or _debug_jie_scroll >= 0.0 or _debug_prompt_test
+	var has_jie_dbg := _debug_reading_demo or _debug_reading_loading or _debug_dl_prompt or _debug_jie_press or _debug_jie_scroll >= 0.0 or _debug_prompt_test or _debug_del_prompt or _debug_del_confirm
 	if not (_debug_open or _debug_cast or _debug_shot != "" or _debug_question != "" or _debug_click_btn or _debug_taps.size() > 0 or has_jie_dbg):
 		return
 	var only_shot := _debug_shot != "" and not _debug_open and not _debug_cast and _debug_question == "" and not _debug_click_btn and _debug_taps.is_empty() and not has_jie_dbg
@@ -1485,6 +1593,13 @@ func _debug_maybe_start() -> void:
 				_set_page_controls_visible(false)
 			elif _debug_jie_press:
 				_on_jie_pressed()
+			elif _debug_del_prompt or _debug_del_confirm:
+				_delete_prompt_open = true
+				_set_page_controls_visible(false)
+				if _debug_del_confirm:
+					await get_tree().create_timer(0.20).timeout
+					_confirm_delete_entry()
+					print("[divine] 删除后卦录数：", _entries.size(), " 选中：", _selected, " 页：", _page)
 			if _debug_prompt_test and _entries.size() > 0:
 				var prompt_txt := _build_interpret_prompt(_entries[0])
 				print("PROMPT_BEGIN\n" + prompt_txt + "\nPROMPT_END")
@@ -1625,6 +1740,8 @@ func _draw() -> void:
 		_draw_reading()
 	if _download_prompt_open:
 		_draw_dl_prompt()
+	if _delete_prompt_open:
+		_draw_delete_prompt()
 
 func _draw_backdrop() -> void:
 	draw_rect(Rect2(0, 0, W, H), INK, true)
@@ -2018,12 +2135,22 @@ func _draw_ledger() -> void:
 	draw_string(serif_font, Vector2(hx, hy), "验 卦 簿", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(0.90, 0.80, 0.62, 0.98))
 	_draw_round(Rect2(hx + 94.0, hy - 17.0, 21.0, 21.0), Color(0.46, 0.12, 0.10, 0.88), Color(0.84, 0.60, 0.38, 0.45), 2, 1)
 	_text_center(serif_font, "录", hx + 104.5, hy - 2.0, 12, Color(0.94, 0.82, 0.64, 0.94))
-	var note := "本机留存 · 只增不改"
+	var note := "本机留存 · 删前须慎"
 	var nw := sans_font.get_string_size(note, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
 	var jb := _jie_btn_rect()
-	draw_string(sans_font, Vector2(jb.position.x - 10.0 - nw, hy - 2.0), note, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(0.56, 0.53, 0.46, 0.88))
+	var db := _del_btn_rect()
+	draw_string(sans_font, Vector2(db.position.x - 10.0 - nw, hy - 2.0), note, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(0.56, 0.53, 0.46, 0.88))
+	var act_on := not _casting and _selected >= 0 and _selected < _entries.size()
+	# 删卦按钮：删当前选中的卦录（先弹确认，防止误删）
+	_draw_round(
+		db,
+		Color(0.20, 0.075, 0.065, 0.94) if act_on else Color(0.08, 0.09, 0.12, 0.55),
+		Color(0.84, 0.48, 0.37, 0.88) if act_on else Color(0.45, 0.42, 0.36, 0.45),
+		3, 1
+	)
+	_text_center(serif_font, "删 卦", db.position.x + db.size.x * 0.5, db.position.y + 19.5, 13, Color(0.98, 0.84, 0.72, 0.96) if act_on else Color(0.48, 0.45, 0.38, 0.75))
 	# 解卦按钮：解当前选中的卦录（把所问与卦签交给本机小模型）
-	var jie_on := not _casting and _selected >= 0 and _selected < _entries.size()
+	var jie_on := act_on
 	_draw_round(
 		jb,
 		Color(0.36, 0.105, 0.085, 0.94) if jie_on else Color(0.08, 0.09, 0.12, 0.55),
@@ -2229,6 +2356,45 @@ func _draw_dl_prompt() -> void:
 	_text_center(serif_font, "去 下 载", go.position.x + go.size.x * 0.5, go.position.y + 29.0, 16, Color(0.98, 0.89, 0.69, 0.98))
 	_draw_round(cancel, Color(0.08, 0.10, 0.14, 0.70), Color(0.55, 0.48, 0.35, 0.62), 3, 1)
 	_text_center(sans_font, "暂 不 解 卦", cancel.position.x + cancel.size.x * 0.5, cancel.position.y + 28.0, 14, Color(0.82, 0.76, 0.64, 0.95))
+
+func _draw_delete_prompt() -> void:
+	draw_rect(Rect2(0, 0, W, H), Color(0.004, 0.006, 0.012, 0.82), true)
+	var g := _delete_prompt_geom()
+	var pr: Rect2 = g["panel"]
+	_draw_glow(pr.get_center(), pr.size.x * 0.65, Color(0.62, 0.24, 0.16, 0.12))
+	_draw_round(pr, Color(0.030, 0.039, 0.064, 0.992), Color(0.78, 0.63, 0.38, 0.62), 4, 1)
+	_corner_brackets(pr.grow(-6.0), Color(0.86, 0.72, 0.46, 0.48), 16.0)
+	var cx := pr.position.x + pr.size.x * 0.5
+	var bx := pr.position.x + 34.0
+	var max_w := pr.size.x - 68.0
+	_text_center(sans_font, "验 卦 簿 · 删 除 卦 录", cx, pr.position.y + 38.0, 11, Color(0.70, 0.60, 0.43, 0.94))
+	_text_center(serif_font, "删 去 这 一 卦 ？", cx, pr.position.y + 84.0, 24, Color(0.95, 0.86, 0.67, 0.98))
+	var e: Dictionary = _entries[_selected] if (_selected >= 0 and _selected < _entries.size()) else {}
+	var q_text := "「%s」" % str(e.get("q", ""))
+	if q_text == "「」":
+		q_text = "（未选中卦录）"
+	var q_lines := _wrap_lines(serif_font, q_text, 15, max_w)
+	if q_lines.size() > 2:
+		q_lines = [q_lines[0], _ellipsize(serif_font, str(q_lines[1]) + "…", 15, max_w)]
+	var qy := pr.position.y + 122.0
+	for ln in q_lines:
+		draw_string(serif_font, Vector2(bx, qy), str(ln), HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.93, 0.88, 0.78, 0.96))
+		qy += 26.0
+	var meta_y := pr.position.y + 122.0 + 26.0 * float(q_lines.size()) + 14.0
+	var ben_txt := str(e.get("ben", ""))
+	var bian_name := str(e.get("bian", "无变卦"))
+	var meta := "%s  ·  本卦 %s" % [str(e.get("time_text", "")), ben_txt]
+	if bian_name != "" and bian_name != "无变卦":
+		meta += " → " + bian_name
+	draw_string(sans_font, Vector2(bx, meta_y), _ellipsize(sans_font, meta, 11, max_w), HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.68, 0.61, 0.47, 0.94))
+	var warn := "卦录删去后不可恢复，对应的解卦结果也会一并移除。"
+	draw_string(sans_font, Vector2(bx, meta_y + 30.0), _ellipsize(sans_font, warn, 13, max_w), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(0.90, 0.62, 0.50, 0.96))
+	var del: Rect2 = g["delete"]
+	var cancel: Rect2 = g["cancel"]
+	_draw_round(del, Color(0.42, 0.11, 0.085, 0.97), Color(0.92, 0.64, 0.46, 0.92), 3, 1)
+	_text_center(serif_font, "删 除", del.position.x + del.size.x * 0.5, del.position.y + 29.0, 16, Color(0.99, 0.90, 0.76, 0.98))
+	_draw_round(cancel, Color(0.08, 0.10, 0.14, 0.70), Color(0.55, 0.48, 0.35, 0.62), 3, 1)
+	_text_center(sans_font, "保 留", cancel.position.x + cancel.size.x * 0.5, cancel.position.y + 28.0, 14, Color(0.82, 0.76, 0.64, 0.95))
 
 func _draw_footer() -> void:
 	var text := "传统民俗文化 · 仅供参玩，不作决断依据"
