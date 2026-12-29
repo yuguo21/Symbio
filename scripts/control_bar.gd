@@ -11,6 +11,7 @@ const PetData := preload("res://scripts/pet_service.gd")
 const PetScript := preload("res://scripts/pet.gd")
 const SponsorScript := preload("res://scripts/sponsor_stand.gd")
 const VocabOverlayScript := preload("res://scripts/vocab.gd")
+const DivinationOverlayScript := preload("res://scripts/divination.gd")
 
 const TIMER_STEPS := [0, 5, 15, 30, 60]   # 分钟；0 = 关
 const BTN_H := 34.0
@@ -28,8 +29,10 @@ var btn_tune: Button
 var btn_fav: Button
 var btn_power: Button
 var btn_ai: Button
+var btn_divine: Button
 var chat: Control
 var vocab_overlay: Control
+var divination_overlay: Control
 var touch_pad: Control
 var tune_panel: Control
 var dl_overlay: Control
@@ -106,9 +109,18 @@ func _ready() -> void:
 	btn_ai = _make_btn("宠物模块：下载")
 	btn_ai.tooltip_text = "下载宠物模块 / 切换宠物（小狗→小猫→小猪→小鹿→关）"
 	btn_ai.pressed.connect(_on_ai_pressed)
+	btn_divine = _make_btn("卜算")
+	btn_divine.tooltip_text = "问卦 · 六爻卜算，结果记入验卦簿"
+	btn_divine.add_theme_stylebox_override("normal", _sb(Color(0.10, 0.075, 0.055, 0.90), Color(0.62, 0.49, 0.28, 0.88)))
+	btn_divine.add_theme_stylebox_override("hover", _sb(Color(0.16, 0.115, 0.08, 0.96), Color(0.88, 0.72, 0.44, 0.96)))
+	btn_divine.add_theme_stylebox_override("pressed", _sb(Color(0.20, 0.13, 0.085, 0.98), Color(0.92, 0.76, 0.48, 0.98)))
+	btn_divine.add_theme_color_override("font_color", Color(0.93, 0.82, 0.60))
+	btn_divine.add_theme_color_override("font_hover_color", Color(1.0, 0.93, 0.76))
+	btn_divine.add_theme_color_override("font_pressed_color", Color(1.0, 0.94, 0.78))
+	btn_divine.pressed.connect(_on_divine_pressed)
 	for b in [btn_quit, btn_lamp, btn_timer, btn_auto, btn_ai]:
 		box.add_child(b)
-	for b in [btn_power, btn_tune, btn_fav]:
+	for b in [btn_divine, btn_power, btn_tune, btn_fav]:
 		top_box.add_child(b)
 	_refresh_lamp()
 	_refresh_auto()
@@ -162,6 +174,15 @@ func _ready() -> void:
 	add_child(dl)
 	dl.progress.connect(_on_dl_progress)
 	dl.finished.connect(_on_dl_finished)
+
+	# 问卦 · 六爻卜算全屏叠加场景（点右上角「卜算」打开；结果写入本机验卦簿）
+	divination_overlay = Control.new()
+	divination_overlay.name = "DivinationOverlay"
+	divination_overlay.set_script(DivinationOverlayScript)
+	divination_overlay.size = size
+	divination_overlay.visible = false
+	divination_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(divination_overlay)
 
 	# 宠物模块（本地模型组件）：按需下载 / 宠物切换状态
 	LlmService.component_changed.connect(_on_component_changed)
@@ -312,6 +333,8 @@ func _enter_power_saving() -> void:
 	_power_saving = true
 	if vocab_overlay != null and vocab_overlay.has_method("set_suppressed"):
 		vocab_overlay.call("set_suppressed", true)
+	if divination_overlay != null and divination_overlay.has_method("set_suppressed"):
+		divination_overlay.call("set_suppressed", true)
 	# 后台下载/输入键盘先收掉，避免后台继续改场景或占着输入焦点
 	if dl_overlay != null and dl_overlay.visible:
 		_cancel_download()
@@ -731,6 +754,12 @@ func _on_timer() -> void:
 	_shown_sec = -1
 	_refresh_timer()
 
+func _on_divine_pressed() -> void:
+	if _power_saving or divination_overlay == null:
+		return
+	if divination_overlay.has_method("open"):
+		divination_overlay.call("open")
+
 func _on_tune() -> void:
 	if tune_panel == null:
 		return
@@ -784,6 +813,8 @@ func _update_power_sub() -> void:
 ## 给 touch_pad 用：触点落在调音面板/弹幕输入框上、正在打字、或下载遮罩显示时不触发摇杆
 func blocks_touch(pos: Vector2) -> bool:
 	if _power_saving:
+		return true
+	if divination_overlay != null and divination_overlay.visible:
 		return true
 	# 顶部功能条区域让给按钮，不触发摇杆
 	if top_box != null and top_box.visible and top_box.get_global_rect().grow(6.0).has_point(pos):
