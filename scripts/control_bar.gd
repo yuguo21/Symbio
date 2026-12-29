@@ -59,6 +59,7 @@ var _dl_mode := "audio"      # audio / component
 var _dl_target := ""
 var _dl_selected := false
 var _dl_token := 0
+var _divine_dl_pending := false
 
 var lamp_on := true
 var auto_on := false
@@ -182,6 +183,7 @@ func _ready() -> void:
 	divination_overlay.size = size
 	divination_overlay.visible = false
 	divination_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	divination_overlay.download_requested.connect(_on_divine_download_requested)
 	add_child(divination_overlay)
 
 	# 宠物模块（本地模型组件）：按需下载 / 宠物切换状态
@@ -560,6 +562,7 @@ func _start_download_for(path: String, dir: String) -> void:
 func _cancel_download() -> void:
 	_dl_token += 1
 	if _dl_mode == "component":
+		_divine_dl_pending = false
 		LlmService.cancel_component_download()
 		dl_overlay.hide_overlay()
 		dl_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -674,6 +677,10 @@ func _on_component_finished(ok: bool, msg: String) -> void:
 			PetService.set_pet("dog")
 		_sync_module()
 		_refresh_ai()
+		if _divine_dl_pending:
+			_divine_dl_pending = false
+			if divination_overlay != null and divination_overlay.visible and divination_overlay.has_method("on_component_ready"):
+				divination_overlay.call("on_component_ready")
 	else:
 		if dl_overlay.visible:
 			dl_overlay.set_error(msg)
@@ -759,6 +766,13 @@ func _on_divine_pressed() -> void:
 		return
 	if divination_overlay.has_method("open"):
 		divination_overlay.call("open")
+
+## 问卦场景里点「解卦」发现本机没下载模型：直接走宠物模块的下载流程，下载框盖到最上层
+func _on_divine_download_requested() -> void:
+	_divine_dl_pending = true
+	_start_component_download()
+	if dl_overlay != null and dl_overlay.get_parent() == self:
+		move_child(dl_overlay, get_child_count() - 1)
 
 func _on_tune() -> void:
 	if tune_panel == null:

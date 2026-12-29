@@ -5,8 +5,11 @@ extends Control
 ## 视觉：玄夜、星穹、旋转卦盘、香火金尘、朱砂动爻、验卦簿；传统民俗文化，仅供参玩
 
 const BOOK_PATH := "user://divination_book.json"
+const READINGS_PATH := "user://divination_readings.json"
 const BOOK_MAX := 60
 const PAGE_ROWS := 3
+
+signal download_requested()
 
 const SERIF_NAMES := ["Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", "serif", "Microsoft YaHei", "Noto Sans CJK SC", "sans-serif"]
 const SANS_NAMES := ["Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", "SimHei", "Arial", "sans-serif"]
@@ -131,8 +134,27 @@ var _glow_tex: GradientTexture2D
 
 var _entries: Array = []
 var _book_path := BOOK_PATH
+var _readings: Dictionary = {}
+var _readings_path := READINGS_PATH
 var _page := 0
 var _selected := -1
+
+# 解卦（把问题 + 卦签交给本地小模型，结果单独存于 divination_readings.json，不改动验卦簿）
+var _reading_open := false
+var _reading_entry: Dictionary = {}
+var _reading_key := ""
+var _reading_text := ""
+var _interp_raw := ""
+var _interp_state := "idle"   # idle / loading / done / error
+var _interp_error := ""
+var _reading_scroll := 0.0
+var _reading_vel := 0.0
+var _reading_dragging := false
+var _reading_drag_last := 0.0
+var _reading_follow := true
+var _reading_max_scroll := 0.0
+var _loading_t := 0.0
+var _download_prompt_open := false
 
 var _casting := false
 var _cast_t := 0.0
@@ -161,6 +183,12 @@ var _debug_cast_hold := -1.0
 var _debug_demo := false
 var _debug_click_btn := false
 var _debug_taps: Array = []
+var _debug_reading_demo := false
+var _debug_reading_loading := false
+var _debug_dl_prompt := false
+var _debug_jie_press := false
+var _debug_jie_scroll := -1.0
+var _debug_prompt_test := false
 
 func _ready() -> void:
 	W = size.x if size.x > 1.0 else 720.0
@@ -174,9 +202,14 @@ func _ready() -> void:
 	_build_ambient()
 	_parse_debug_args()
 	_load_book()
+	_load_readings()
 	if _debug_demo and _nosave:
 		_seed_demo_entries()
 	_layout()
+	LlmService.task_chunk.connect(_on_llm_chunk)
+	LlmService.task_finished.connect(_on_llm_finished)
+	LlmService.task_failed.connect(_on_llm_failed)
+	LlmService.component_changed.connect(_on_component_changed)
 	call_deferred("_debug_maybe_start")
 
 func _build_fonts() -> void:
@@ -338,6 +371,15 @@ func _layout() -> void:
 
 # ---------- 开关与输入 ----------
 
+## 解卦阅读层 / 下载提示层打开时，隐藏属于主界面的三个子控件（否则它们会盖在自绘面板上）
+func _set_page_controls_visible(on: bool) -> void:
+	if line_edit != null:
+		line_edit.visible = on
+	if btn_cast != null:
+		btn_cast.visible = on
+	if btn_close != null:
+		btn_close.visible = on
+
 func open() -> void:
 	if visible:
 		return
@@ -345,8 +387,12 @@ func open() -> void:
 	set_process(true)
 	_open_t = 0.0
 	modulate.a = 0.0
+	_reading_open = false
+	_download_prompt_open = false
+	_set_page_controls_visible(true)
 	if not _casting and not (_debug_demo and _nosave):
 		_load_book()
+		_load_readings()
 	if not _casting:
 		_selected = 0 if _entries.size() > 0 else -1
 		_page = 0
@@ -362,6 +408,11 @@ func open() -> void:
 func close() -> void:
 	if _casting:
 		_cancel_cast()
+	if _reading_open or _interp_state == "loading":
+		_close_reading()
+	_reading_open = false
+	_download_prompt_open = false
+	_set_page_controls_visible(true)
 	visible = false
 	set_process(false)
 	if line_edit != null:
@@ -429,7 +480,18 @@ func _process(dt: float) -> void:
 	modulate.a = e * e * (3.0 - 2.0 * e)
 	_warn_t = maxf(0.0, _warn_t - dt)
 	_ring_pulse_t += dt
+	_loading_t += dt
 	_ring_angle += dt * (0.10 + (0.72 if _casting else 0.0))
+	if _reading_open:
+		if not _reading_dragging:
+			if absf(_reading_vel) > 1.0:
+				_reading_scroll += _reading_vel * dt
+				_reading_vel = lerpf(_reading_vel, 0.0, clampf(dt * 7.0, 0.0, 1.0))
+				if _reading_scroll <= 0.0 or _reading_scroll >= _reading_max_scroll:
+					_reading_vel = 0.0
+			_reading_scroll = clampf(_reading_scroll, 0.0, _reading_max_scroll)
+			if _interp_state == "loading" and _reading_follow:
+				_reading_scroll = _reading_max_scroll
 	# 金尘上升
 	for m in _motes:
 		m["y"] = float(m["y"]) - float(m["sp"]) * dt * 0.12
@@ -513,6 +575,14 @@ func _spawn_finish_burst() -> void:
 func _input(event: InputEvent) -> void:
 	if not visible:
 		return
+	if _download_prompt_open:
+		if _handle_dl_prompt_input(event):
+			get_viewport().set_input_as_handled()
+		return
+	if _reading_open:
+		if _handle_reading_input(event):
+			get_viewport().set_input_as_handled()
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_ESCAPE:
 			close()
@@ -538,13 +608,25 @@ func _input(event: InputEvent) -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST and visible:
-		close()
+		if _download_prompt_open:
+			_close_download_prompt()
+		elif _reading_open:
+			_close_reading()
+		else:
+			close()
+
+func _jie_btn_rect() -> Rect2:
+	var r := _ledger_rect
+	return Rect2(r.end.x - 16.0 - 62.0, r.position.y + 11.0, 62.0, 28.0)
 
 func _handle_ledger_tap(pos: Vector2) -> bool:
 	if _casting:
 		return _ledger_rect.has_point(pos)
 	if not _ledger_rect.has_point(pos):
 		return false
+	if _jie_btn_rect().has_point(pos):
+		_on_jie_pressed()
+		return true
 	var r := _ledger_rect
 	var top := r.position.y + 46.0
 	var row_h := 70.0
@@ -563,6 +645,146 @@ func _handle_ledger_tap(pos: Vector2) -> bool:
 			_page = mini(pc - 1, _page + 1)
 		queue_redraw()
 		return true
+	return true
+
+# ---------- 解卦阅读面板 / 下载提示：几何与输入 ----------
+
+func _reading_panel_rect() -> Rect2:
+	return Rect2(_content_x, 42.0, _content_w, H - 96.0)
+
+func _reading_view_rect() -> Rect2:
+	var pr := _reading_panel_rect()
+	return Rect2(pr.position.x + 28.0, pr.position.y + 152.0, pr.size.x - 56.0, pr.size.y - 244.0)
+
+func _reading_close_rect() -> Rect2:
+	var pr := _reading_panel_rect()
+	return Rect2(pr.end.x - 58.0, pr.position.y + 14.0, 40.0, 36.0)
+
+func _reading_regen_rect() -> Rect2:
+	var pr := _reading_panel_rect()
+	return Rect2(pr.end.x - 28.0 - 146.0, pr.end.y - 58.0, 146.0, 40.0)
+
+func _dl_prompt_geom() -> Dictionary:
+	var pw := minf(560.0, W - 64.0)
+	var ph := 380.0
+	var pr := Rect2((W - pw) * 0.5, maxf(90.0, (H - ph) * 0.5 - 20.0), pw, ph)
+	var bw := minf(176.0, (pw - 72.0) * 0.5)
+	var by := pr.end.y - 68.0
+	return {
+		"panel": pr,
+		"go": Rect2(pr.position.x + 24.0, by, bw, 46.0),
+		"cancel": Rect2(pr.end.x - 24.0 - bw, by, bw, 46.0),
+	}
+
+func _handle_reading_input(event: InputEvent) -> bool:
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_ESCAPE:
+			_close_reading()
+			return true
+		if event.keycode == KEY_DOWN or event.keycode == KEY_PAGEDOWN:
+			_reading_scroll = clampf(_reading_scroll + (64.0 if event.keycode == KEY_DOWN else 420.0), 0.0, _reading_max_scroll)
+			_reading_vel = 0.0
+			_reading_follow = _reading_scroll >= _reading_max_scroll - 10.0
+			queue_redraw()
+			return true
+		if event.keycode == KEY_UP or event.keycode == KEY_PAGEUP:
+			_reading_scroll = clampf(_reading_scroll - (64.0 if event.keycode == KEY_UP else 420.0), 0.0, _reading_max_scroll)
+			_reading_vel = 0.0
+			_reading_follow = _reading_scroll >= _reading_max_scroll - 10.0
+			queue_redraw()
+			return true
+		return false
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			_reading_press(event.position)
+		else:
+			_reading_release()
+		return true
+	if event is InputEventScreenDrag:
+		_reading_drag(event.position)
+		return true
+	if event is InputEventMouseButton:
+		if event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			_reading_scroll = clampf(_reading_scroll + 76.0, 0.0, _reading_max_scroll)
+			_reading_vel = 0.0
+			_reading_follow = _reading_scroll >= _reading_max_scroll - 10.0
+			queue_redraw()
+			return true
+		if event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_UP:
+			_reading_scroll = clampf(_reading_scroll - 76.0, 0.0, _reading_max_scroll)
+			_reading_vel = 0.0
+			_reading_follow = _reading_scroll >= _reading_max_scroll - 10.0
+			queue_redraw()
+			return true
+		if DisplayServer.is_touchscreen_available():
+			return true
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			if event.pressed:
+				_reading_press(event.position)
+			else:
+				_reading_release()
+		return true
+	if event is InputEventMouseMotion:
+		if _reading_dragging:
+			_reading_drag(event.position)
+		return true
+	return false
+
+func _reading_press(pos: Vector2) -> void:
+	if _reading_close_rect().has_point(pos):
+		_close_reading()
+		return
+	if _reading_regen_rect().has_point(pos):
+		if _interp_state != "loading":
+			_on_regen_pressed()
+		return
+	if _reading_panel_rect().has_point(pos):
+		_reading_dragging = true
+		_reading_drag_last = pos.y
+		_reading_vel = 0.0
+
+func _reading_drag(pos: Vector2) -> void:
+	if not _reading_dragging:
+		return
+	var dy := pos.y - _reading_drag_last
+	_reading_drag_last = pos.y
+	if absf(dy) > 0.01:
+		_reading_scroll = clampf(_reading_scroll - dy, 0.0, _reading_max_scroll)
+		_reading_vel = clampf(-dy * 48.0, -1800.0, 1800.0)
+		_reading_follow = _reading_scroll >= _reading_max_scroll - 12.0
+		queue_redraw()
+
+func _reading_release() -> void:
+	_reading_dragging = false
+	if absf(_reading_vel) < 60.0:
+		_reading_vel = 0.0
+
+func _handle_dl_prompt_input(event: InputEvent) -> bool:
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_ESCAPE:
+			_close_download_prompt()
+			return true
+		return false
+	var pos := Vector2.ZERO
+	var tap := false
+	if event is InputEventScreenTouch and event.pressed:
+		pos = event.position
+		tap = true
+	elif event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		if DisplayServer.is_touchscreen_available():
+			return true
+		pos = event.position
+		tap = true
+	if not tap:
+		return true
+	var g := _dl_prompt_geom()
+	if (g["go"] as Rect2).has_point(pos):
+		_download_prompt_open = false
+		_set_page_controls_visible(not _reading_open)
+		queue_redraw()
+		download_requested.emit()
+	elif (g["cancel"] as Rect2).has_point(pos) or not (g["panel"] as Rect2).has_point(pos):
+		_close_download_prompt()
 	return true
 
 # ---------- 验卦簿存取 ----------
@@ -597,6 +819,314 @@ func _save_book() -> void:
 
 func _page_count() -> int:
 	return maxi(1, int(ceil(float(_entries.size()) / float(PAGE_ROWS))))
+
+# ---------- 解卦：本地模型调用 / 结果缓存 / 阅读面板 / 下载提示 ----------
+
+func _entry_key(e: Dictionary) -> String:
+	return "%s|%s|%s" % [str(int(e.get("t", 0))), str(e.get("full_time", "")), str(e.get("q", ""))]
+
+func _load_readings() -> void:
+	_readings.clear()
+	if _nosave:
+		return
+	if not FileAccess.file_exists(_readings_path):
+		return
+	var data = JSON.parse_string(FileAccess.get_file_as_string(_readings_path))
+	if typeof(data) != TYPE_DICTIONARY:
+		return
+	var d = data.get("readings", {})
+	if typeof(d) != TYPE_DICTIONARY:
+		return
+	for k in d:
+		var item = d[k]
+		if typeof(item) != TYPE_DICTIONARY:
+			continue
+		var tx := str(item.get("text", "")).strip_edges()
+		if tx != "":
+			_readings[str(k)] = {"text": tx, "saved": int(item.get("saved", 0))}
+
+func _save_reading(key: String, text: String) -> void:
+	if _nosave or key == "" or text.strip_edges() == "":
+		return
+	_readings[key] = {"text": text.strip_edges(), "saved": int(Time.get_unix_time_from_system())}
+	_save_readings()
+
+func _save_readings() -> void:
+	if _nosave:
+		return
+	# 只保留仍在验卦簿里的卦录对应解读，避免文件无限增长
+	var keep := {}
+	for e in _entries:
+		var k := _entry_key(e)
+		if _readings.has(k):
+			keep[k] = _readings[k]
+	_readings = keep
+	var f := FileAccess.open(_readings_path, FileAccess.WRITE)
+	if f != null:
+		f.store_string(JSON.stringify({"version": 1, "readings": _readings}, "\t"))
+
+func _on_jie_pressed() -> void:
+	if _casting:
+		return
+	if _selected < 0 or _selected >= _entries.size():
+		return
+	var e: Dictionary = _entries[_selected]
+	var k := _entry_key(e)
+	if _readings.has(k):
+		var cached := str((_readings[k] as Dictionary).get("text", "")).strip_edges()
+		if cached != "":
+			_open_cached_reading(e, k, cached)
+			return
+	if not LlmService.is_component_ready():
+		_open_download_prompt()
+		return
+	_start_interpret(e)
+
+func _open_cached_reading(e: Dictionary, key: String, text: String) -> void:
+	if LlmService.busy_owner() == "divination":
+		LlmService.cancel_if_owner("divination")
+	_reading_entry = e
+	_reading_key = key
+	_reading_text = text
+	_interp_raw = ""
+	_interp_state = "done"
+	_interp_error = ""
+	_reading_open = true
+	_reading_scroll = 0.0
+	_reading_vel = 0.0
+	_reading_dragging = false
+	_reading_follow = false
+	_set_page_controls_visible(false)
+	if line_edit != null:
+		line_edit.release_focus()
+	if get_viewport() != null:
+		get_viewport().gui_release_focus()
+	LlmService.typing = false
+	DisplayServer.virtual_keyboard_hide()
+	queue_redraw()
+
+func _start_interpret(e: Dictionary) -> void:
+	if e.is_empty():
+		return
+	if not LlmService.is_component_ready():
+		_open_download_prompt()
+		return
+	if LlmService.busy_owner() == "divination":
+		LlmService.cancel_if_owner("divination")
+	_reading_entry = e
+	_reading_key = _entry_key(e)
+	_reading_open = true
+	_reading_scroll = 0.0
+	_reading_vel = 0.0
+	_reading_follow = true
+	_reading_dragging = false
+	_reading_text = ""
+	_interp_raw = ""
+	_interp_state = "loading"
+	_interp_error = ""
+	_loading_t = 0.0
+	_set_page_controls_visible(false)
+	if line_edit != null:
+		line_edit.release_focus()
+	if get_viewport() != null:
+		get_viewport().gui_release_focus()
+	LlmService.typing = false
+	DisplayServer.virtual_keyboard_hide()
+	var prompt := _build_interpret_prompt(e)
+	if "--debug-llm" in OS.get_cmdline_user_args():
+		print("[divine] 发送解卦提示词：\n" + prompt)
+	var ok: bool = LlmService.start(prompt, LlmService.UNLIMITED_TOKENS, 0.72, 0.9, 40, 1.12, "divination")
+	if not ok and _interp_state == "loading":
+		_interp_state = "error"
+		_interp_error = LlmService.last_error()
+	queue_redraw()
+
+func _close_reading() -> void:
+	if not _reading_open:
+		return
+	if LlmService.busy_owner() == "divination":
+		LlmService.cancel_if_owner("divination")
+	_reading_open = false
+	_interp_state = "idle"
+	_interp_raw = ""
+	_interp_error = ""
+	_reading_dragging = false
+	_reading_vel = 0.0
+	_set_page_controls_visible(not _download_prompt_open)
+	queue_redraw()
+
+func _open_download_prompt() -> void:
+	_download_prompt_open = true
+	_set_page_controls_visible(false)
+	queue_redraw()
+
+func _close_download_prompt() -> void:
+	_download_prompt_open = false
+	_set_page_controls_visible(not _reading_open)
+	queue_redraw()
+
+## 问卦里点「去下载」后，control_bar 下载完宠物模块会回调这里：自动接着解当前这一卦
+func on_component_ready() -> void:
+	if not visible:
+		return
+	_download_prompt_open = false
+	_set_page_controls_visible(not _reading_open)
+	if _reading_open and _interp_state == "error" and not _reading_entry.is_empty():
+		_start_interpret(_reading_entry)
+	elif not _reading_open and _selected >= 0 and _selected < _entries.size():
+		_start_interpret(_entries[_selected])
+	queue_redraw()
+
+func _on_component_changed() -> void:
+	if _download_prompt_open and LlmService.is_component_ready():
+		_download_prompt_open = false
+		_set_page_controls_visible(not _reading_open)
+		queue_redraw()
+
+func _on_regen_pressed() -> void:
+	if _interp_state == "loading":
+		return
+	var target: Dictionary = _reading_entry
+	if target.is_empty() and _selected >= 0 and _selected < _entries.size():
+		target = _entries[_selected]
+	if target.is_empty():
+		return
+	if not LlmService.is_component_ready():
+		_open_download_prompt()
+		return
+	_start_interpret(target)
+
+func _on_llm_chunk(owner: String, text: String) -> void:
+	if owner != "divination" or not _reading_open or _interp_state != "loading":
+		return
+	_interp_raw += text
+	_reading_text = _clean_reading(_interp_raw)
+	if _reading_follow:
+		_reading_scroll = _reading_max_scroll
+	queue_redraw()
+
+func _on_llm_finished(owner: String, text: String) -> void:
+	if owner != "divination" or not _reading_open or _interp_state != "loading":
+		return
+	var raw := text if text.strip_edges() != "" else _interp_raw
+	var final_text := _clean_reading(raw)
+	if final_text == "":
+		_interp_state = "error"
+		_interp_error = "模型没有给出解卦内容，点「重新解卦」再试一次。"
+		queue_redraw()
+		return
+	_reading_text = final_text
+	_interp_state = "done"
+	_interp_error = ""
+	_reading_scroll = 0.0
+	_reading_vel = 0.0
+	_reading_follow = false
+	_save_reading(_reading_key, final_text)
+	if "--debug-llm" in OS.get_cmdline_user_args():
+		print("[divine] 解卦完成：%s" % final_text.substr(0, 80))
+	queue_redraw()
+
+func _on_llm_failed(owner: String, reason: String) -> void:
+	if owner != "divination" or not _reading_open or _interp_state != "loading":
+		return
+	_interp_state = "error"
+	if reason.contains("打断"):
+		_interp_error = "解卦被新的请求打断了，点「重新解卦」再试一次。"
+	else:
+		_interp_error = "解卦失败：" + reason + "\n点「重新解卦」再试一次。"
+	queue_redraw()
+
+## 去掉模型输出里的思考块，只保留正文（与宠物聊天同一套 Qwen3.5 关闭思考模式）
+func _visible_text(text: String) -> String:
+	var close_tag := "<" + "/think>"
+	var pos := text.rfind(close_tag)
+	if pos >= 0:
+		return text.substr(pos + close_tag.length())
+	if text.contains("<" + "think"):
+		return ""
+	return text
+
+func _clean_reading(text: String) -> String:
+	var s := _visible_text(text)
+	var out := ""
+	for i in s.length():
+		var c := s.unicode_at(i)
+		if c == 9:
+			out += " "
+		elif c == 13:
+			continue
+		elif c == 10:
+			out += "\n"
+		elif c >= 32:
+			out += char(c)
+	out = out.replace("<|im_start|>", "").replace("<|im_end|>", "")
+	out = out.replace("<" + "think>", "").replace("<" + "/think>", "")
+	while out.contains("\n\n\n"):
+		out = out.replace("\n\n\n", "\n\n")
+	return out.strip_edges()
+
+## 把「所问 + 卦签」拼成给 Qwen3.5 的 ChatML 提示词；空 think 块保持关闭思考，直接出正文
+func _build_interpret_prompt(e: Dictionary) -> String:
+	var sys := (
+		"你是通晓《周易》六爻的解卦者。请依据所问和卦签，用平实、克制的中文解读这一卦，不装神弄鬼，不编造卦辞，不作绝对吉凶保证。"
+		+ "要求：分三段写，段落之间换行。第一段讲本卦的核心象意；"
+		+ "第二段结合所问，说明动爻、变卦与世应带来的变化和提醒；"
+		+ "第三段给两三条能实际去做的建议。总字数约 250 到 400 字。"
+		+ "不要复述卦签原文，不用标题和编号，结尾写“仅供参考，事在人为。”"
+	)
+	var lines: Array = e.get("lines", [])
+	var line_txt := ""
+	for row in 6:
+		var li := 5 - row
+		if li < 0 or li >= lines.size():
+			continue
+		var ln: Dictionary = lines[li]
+		var yy := "阴" if not bool(ln.get("yang", true)) else "阳"
+		var dd := "动" if bool(ln.get("dong", false)) else "静"
+		var tag := ""
+		if bool(ln.get("shi", false)):
+			tag = " 世"
+		elif bool(ln.get("ying", false)):
+			tag = " 应"
+		line_txt += "%s爻 %s %s %s(%s) %s %s%s\n" % [
+			str(ln.get("pos", "")), yy, dd, str(ln.get("ganzhi", "")), str(ln.get("zhi_el", "")),
+			str(ln.get("qin", "")), str(ln.get("shen", "")), tag,
+		]
+	var hints: Array = e.get("hints", [])
+	var hs: Array = []
+	for h in hints:
+		var htxt := str(h).strip_edges()
+		while htxt.ends_with("。"):
+			htxt = htxt.substr(0, htxt.length() - 1)
+		hs.append(htxt)
+	var hint_txt := "；".join(PackedStringArray(hs)) + "。" if hs.size() > 0 else ""
+	var dong := str(e.get("dong", ""))
+	if dong == "":
+		dong = "六爻皆静"
+	var bian := str(e.get("bian", "无变卦"))
+	var bian_line := bian
+	if bian != "" and bian != "无变卦":
+		var bm := str(e.get("bian_mean", ""))
+		if bm != "":
+			bian_line += "（" + bm + "）"
+	var user := (
+		"【所问】" + str(e.get("q", "")) + "\n"
+		+ "【起卦时间】" + str(e.get("full_time", "")) + "（" + str(e.get("day", "")) + "）\n"
+		+ "【本卦】" + str(e.get("ben", "")) + "（" + str(e.get("upper", "")) + "上 " + str(e.get("lower", ""))
+			+ "下，" + str(e.get("gong", "")) + "宫，世在" + str(POS_NAME[clampi(int(e.get("shi", 1)) - 1, 0, 5)])
+			+ "爻，应在" + str(POS_NAME[clampi(int(e.get("ying", 1)) - 1, 0, 5)]) + "爻）：" + str(e.get("mean", "")) + "\n"
+		+ "【动爻】" + dong + "\n"
+		+ "【变卦】" + bian_line + "\n"
+		+ "【六爻（自上而下）】\n" + line_txt
+		+ "【卦变】" + str(e.get("var_text", "")) + "\n"
+		+ "【观象】" + hint_txt + "\n"
+		+ "请解这一卦。"
+	)
+	return (
+		"<|im_start|>system\n" + sys + "<|im_end|>\n"
+		+ "<|im_start|>user\n" + user + "<|im_end|>\n"
+		+ "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+	)
 
 # ---------- 卜算模型：采样与装卦 ----------
 
@@ -861,6 +1391,18 @@ func _parse_debug_args() -> void:
 			_book_path = "user://" + a.substr("--divine-book:".length())
 		elif a == "--divine-click-btn":
 			_debug_click_btn = true
+		elif a == "--divine-jie-demo":
+			_debug_reading_demo = true
+		elif a == "--divine-jie-loading":
+			_debug_reading_loading = true
+		elif a == "--divine-dl-prompt":
+			_debug_dl_prompt = true
+		elif a == "--divine-jie-press":
+			_debug_jie_press = true
+		elif a == "--divine-prompt-test":
+			_debug_prompt_test = true
+		elif a.begins_with("--divine-jie-scroll:"):
+			_debug_jie_scroll = maxf(0.0, float(a.substr("--divine-jie-scroll:".length())))
 		elif a.begins_with("--divine-tap:"):
 			var parts := a.substr("--divine-tap:".length()).split(",")
 			if parts.size() >= 2:
@@ -881,9 +1423,10 @@ func _debug_push_tap(pos: Vector2) -> void:
 	get_viewport().push_input(ev2, true)
 
 func _debug_maybe_start() -> void:
-	if not (_debug_open or _debug_cast or _debug_shot != "" or _debug_question != "" or _debug_click_btn or _debug_taps.size() > 0):
+	var has_jie_dbg := _debug_reading_demo or _debug_reading_loading or _debug_dl_prompt or _debug_jie_press or _debug_jie_scroll >= 0.0 or _debug_prompt_test
+	if not (_debug_open or _debug_cast or _debug_shot != "" or _debug_question != "" or _debug_click_btn or _debug_taps.size() > 0 or has_jie_dbg):
 		return
-	var only_shot := _debug_shot != "" and not _debug_open and not _debug_cast and _debug_question == "" and not _debug_click_btn and _debug_taps.is_empty()
+	var only_shot := _debug_shot != "" and not _debug_open and not _debug_cast and _debug_question == "" and not _debug_click_btn and _debug_taps.is_empty() and not has_jie_dbg
 	if not only_shot:
 		if _debug_click_btn:
 			await get_tree().create_timer(0.25 * _debug_wait / maxf(0.05, _debug_wait) + 0.35).timeout
@@ -905,11 +1448,62 @@ func _debug_maybe_start() -> void:
 			await get_tree().create_timer(hold).timeout
 		else:
 			await get_tree().create_timer(_debug_wait).timeout
-		for tp in _debug_taps:
-			_debug_push_tap(tp)
-			await get_tree().create_timer(0.18).timeout
+		if has_jie_dbg:
+			if _entries.is_empty():
+				_seed_demo_entries()
+			if _selected < 0 and _entries.size() > 0:
+				_selected = 0
+			if _debug_reading_demo:
+				var e: Dictionary = _entries[0]
+				_reading_entry = e
+				_reading_key = _entry_key(e)
+				_reading_open = true
+				_set_page_controls_visible(false)
+				_interp_state = "done"
+				_reading_text = (
+					"这一卦本卦为天风姤，上乾下巽，乾为天，巽为风，风行天下，万物相遇。卦象讲的是不期而遇、忽然起了变化，原本平稳的局面被一阵外来的风搅动。世爻落在上九，说明主动权在你手里，但也提醒你位置偏高，容易把话说满。\n\n"
+					+ "动爻在初爻与三爻，初爻为根基，三爻为门户，两处同时发动，意味着事情的起点和中间的交接环节都在变。变卦为天水讼，讼有争执、分歧之意，说明接下来容易在责任、钱物或说法上出现不同意见，不宜硬碰硬。应爻临兄弟，对方未必是存心为难，只是各有立场，先把边界和条件讲清楚，比急着争一个对错更有用。\n\n"
+					+ "就像你原本只想安安静静做完手里的事，忽然有人来问、来比较、来分一杯羹，心里难免起波澜。这时候最忌一时上头，把话说绝、把路走窄。风来得快，也会过去，关键是站稳自己的脚跟，不被一时的热闹带走。\n\n"
+					+ "眼下更适合先观察，不必急着答应，也不必急着否定。把该留的证据留好，把要谈的条件摆明；能缓一步就缓一步，等对方的态度更清楚再落子。若一定要动，先从最小的一步试起，给自己留退路。\n\n"
+					+ "仅供参考，事在人为。"
+				)
+				_reading_scroll = 0.0
+				_reading_follow = false
+			elif _debug_reading_loading:
+				var e2: Dictionary = _entries[0]
+				_reading_entry = e2
+				_reading_key = _entry_key(e2)
+				_reading_open = true
+				_set_page_controls_visible(false)
+				_interp_state = "loading"
+				_reading_text = ""
+				_interp_raw = ""
+				_reading_scroll = 0.0
+				_reading_follow = true
+			elif _debug_dl_prompt:
+				_download_prompt_open = true
+				_set_page_controls_visible(false)
+			elif _debug_jie_press:
+				_on_jie_pressed()
+			if _debug_prompt_test and _entries.size() > 0:
+				var prompt_txt := _build_interpret_prompt(_entries[0])
+				print("PROMPT_BEGIN\n" + prompt_txt + "\nPROMPT_END")
+				if _debug_shot != "":
+					var pf := FileAccess.open(_debug_shot.get_base_dir().path_join("prompt.txt"), FileAccess.WRITE)
+					if pf != null:
+						pf.store_string(prompt_txt)
+						pf.close()
+			if _debug_jie_scroll >= 0.0 and _reading_open:
+				_reading_text = _reading_text + "\n\n" + _reading_text
+				await get_tree().create_timer(0.20).timeout
+				_reading_scroll = _debug_jie_scroll
+				_reading_follow = false
+			await get_tree().create_timer(0.25).timeout
 	else:
 		await get_tree().create_timer(_debug_wait).timeout
+	for tp in _debug_taps:
+		_debug_push_tap(tp)
+		await get_tree().create_timer(0.18).timeout
 	if _debug_shot != "":
 		await RenderingServer.frame_post_draw
 		var img := get_viewport().get_texture().get_image()
@@ -947,6 +1541,25 @@ func _wrap_lines(f: Font, text: String, fs: int, max_w: float) -> Array:
 			if cur != "" and f.get_string_size(test, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > max_w:
 				out.append(cur)
 				cur = ch
+			else:
+				cur = test
+		out.append(cur)
+	return out
+
+func _wrap_reading_lines(f: Font, text: String, fs: int, max_w: float) -> Array:
+	var out: Array = []
+	var no_start := "，。、；：？！）》」』】”’…,.;:?!)]}"
+	for para in text.split("\n"):
+		var cur := ""
+		for i in para.length():
+			var ch := para.substr(i, 1)
+			var test := cur + ch
+			if cur != "" and f.get_string_size(test, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > max_w:
+				if no_start.contains(ch):
+					cur = test
+				else:
+					out.append(cur)
+					cur = ch
 			else:
 				cur = test
 		out.append(cur)
@@ -1008,6 +1621,10 @@ func _draw() -> void:
 	_draw_detail()
 	_draw_ledger()
 	_draw_footer()
+	if _reading_open:
+		_draw_reading()
+	if _download_prompt_open:
+		_draw_dl_prompt()
 
 func _draw_backdrop() -> void:
 	draw_rect(Rect2(0, 0, W, H), INK, true)
@@ -1403,7 +2020,17 @@ func _draw_ledger() -> void:
 	_text_center(serif_font, "录", hx + 104.5, hy - 2.0, 12, Color(0.94, 0.82, 0.64, 0.94))
 	var note := "本机留存 · 只增不改"
 	var nw := sans_font.get_string_size(note, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
-	draw_string(sans_font, Vector2(r.end.x - 18.0 - nw, hy - 2.0), note, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(0.56, 0.53, 0.46, 0.88))
+	var jb := _jie_btn_rect()
+	draw_string(sans_font, Vector2(jb.position.x - 10.0 - nw, hy - 2.0), note, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(0.56, 0.53, 0.46, 0.88))
+	# 解卦按钮：解当前选中的卦录（把所问与卦签交给本机小模型）
+	var jie_on := not _casting and _selected >= 0 and _selected < _entries.size()
+	_draw_round(
+		jb,
+		Color(0.36, 0.105, 0.085, 0.94) if jie_on else Color(0.08, 0.09, 0.12, 0.55),
+		Color(0.88, 0.72, 0.44, 0.92) if jie_on else Color(0.45, 0.42, 0.36, 0.45),
+		3, 1
+	)
+	_text_center(serif_font, "解 卦", jb.position.x + jb.size.x * 0.5, jb.position.y + 19.5, 13, Color(0.97, 0.87, 0.66, 0.98) if jie_on else Color(0.48, 0.45, 0.38, 0.75))
 	_dashed_line(r.position.x + 16.0, r.end.x - 16.0, r.position.y + 41.0, Color(0.72, 0.59, 0.37, 0.26))
 	var top := r.position.y + 46.0
 	var row_h := 70.0
@@ -1458,6 +2085,150 @@ func _draw_ledger() -> void:
 		draw_string(sans_font, Vector2(r.position.x + 20.0, py), "‹ 上一页", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, lcol)
 		var rw := sans_font.get_string_size("下一页 ›", HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x
 		draw_string(sans_font, Vector2(r.end.x - 20.0 - rw, py), "下一页 ›", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, rcol)
+
+# ---------- 解卦阅读面板 / 下载提示：绘制 ----------
+
+func _draw_reading() -> void:
+	var pr := _reading_panel_rect()
+	draw_rect(Rect2(0, 0, W, H), Color(0.006, 0.008, 0.014, 0.80), true)
+	_draw_glow(Vector2(W * 0.5, pr.position.y + 110.0), W * 0.58, Color(0.52, 0.39, 0.18, 0.12))
+	_draw_round(pr, Color(0.030, 0.039, 0.064, 0.988), Color(0.78, 0.63, 0.38, 0.58), 4, 1)
+	_corner_brackets(pr.grow(-6.0), Color(0.86, 0.72, 0.46, 0.45), 16.0)
+
+	var x0 := pr.position.x + 28.0
+	var e := _reading_entry
+	var is_loading := _interp_state == "loading"
+
+	# 顶部
+	draw_string(sans_font, Vector2(x0, pr.position.y + 34.0), "玄 机 · 卦 签 解 读", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.70, 0.60, 0.43, 0.94))
+	draw_string(serif_font, Vector2(x0, pr.position.y + 76.0), "解  卦", HORIZONTAL_ALIGNMENT_LEFT, -1, 30, Color(0.96, 0.88, 0.69, 1.0))
+	draw_string(serif_font, Vector2(x0 + 96.0, pr.position.y + 74.0), "AI", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(0.66, 0.56, 0.40, 0.88))
+	# 状态小字（关闭按钮左侧）
+	var st_txt := ""
+	var st_col := Color(0.62, 0.58, 0.50, 0.9)
+	if is_loading:
+		st_txt = "正在解卦"
+		st_col = Color(0.93, 0.82, 0.58, 0.62 + 0.34 * sin(_loading_t * 3.2))
+	elif _interp_state == "error":
+		st_txt = "解卦未成"
+		st_col = Color(0.90, 0.50, 0.40, 0.95)
+	elif _interp_state == "done":
+		st_txt = "已存本机"
+	var cr := _reading_close_rect()
+	if st_txt != "":
+		var sw := sans_font.get_string_size(st_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x
+		draw_string(sans_font, Vector2(cr.position.x - 12.0 - sw, pr.position.y + 38.0), st_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 11, st_col)
+	_draw_round(cr, Color(0.10, 0.12, 0.17, 0.78), Color(0.62, 0.52, 0.36, 0.58), 3, 1)
+	_text_center(sans_font, "×", cr.position.x + cr.size.x * 0.5, cr.position.y + 25.0, 20, Color(0.88, 0.80, 0.64, 0.96))
+
+	# 所问与卦名
+	var q_text := _ellipsize(serif_font, "「%s」" % str(e.get("q", "")), 14, pr.size.x - 56.0)
+	draw_string(serif_font, Vector2(x0, pr.position.y + 108.0), q_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(0.92, 0.88, 0.80, 0.96))
+	var bian := str(e.get("bian", "无变卦"))
+	var gua_meta := "本卦 " + str(e.get("ben", ""))
+	if bian != "" and bian != "无变卦":
+		gua_meta += "  →  " + bian
+	else:
+		gua_meta += "  ·  六爻皆静"
+	gua_meta += "  ·  " + str(e.get("day", ""))
+	draw_string(sans_font, Vector2(x0, pr.position.y + 132.0), _ellipsize(sans_font, gua_meta, 10.5, pr.size.x - 56.0), HORIZONTAL_ALIGNMENT_LEFT, -1, 10.5, Color(0.65, 0.59, 0.47, 0.92))
+	_dashed_line(x0, pr.end.x - 28.0, pr.position.y + 145.0, Color(0.72, 0.59, 0.37, 0.30))
+
+	var vr := _reading_view_rect()
+	var text := _reading_text
+	if _interp_state == "error":
+		_reading_max_scroll = 0.0
+		var err_txt := _interp_error
+		var err_lines := _wrap_lines(sans_font, err_txt, 15, vr.size.x - 30.0)
+		var total_h := float(err_lines.size()) * 30.0
+		var ey := vr.position.y + maxf(40.0, (vr.size.y - total_h) * 0.5 - 20.0)
+		for ln in err_lines:
+			_text_center(sans_font, str(ln), vr.position.x + vr.size.x * 0.5, ey + 28.0, 15, Color(0.94, 0.62, 0.50, 0.95))
+			ey += 30.0
+	elif text == "" and is_loading:
+		_reading_max_scroll = 0.0
+		var dots := "…".repeat(1 + int(_loading_t * 1.6) % 3)
+		_text_center(serif_font, "正 在 解 卦" + dots, vr.position.x + vr.size.x * 0.5, vr.position.y + vr.size.y * 0.46, 22, Color(0.92, 0.82, 0.60, 0.95))
+		_text_center(sans_font, "本机小模型正在读卦签，首次加载会稍慢，请稍候", vr.position.x + vr.size.x * 0.5, vr.position.y + vr.size.y * 0.46 + 40.0, 12, Color(0.60, 0.56, 0.48, 0.9))
+	else:
+		var shown := text
+		if is_loading:
+			shown += "▌"
+		var fs := 17
+		var line_h := 30.0
+		var lines := _wrap_reading_lines(serif_font, shown, fs, vr.size.x - 18.0)
+		var content_h := float(lines.size()) * line_h
+		_reading_max_scroll = maxf(0.0, content_h - vr.size.y + 8.0)
+		_reading_scroll = clampf(_reading_scroll, 0.0, _reading_max_scroll)
+		if is_loading and _reading_follow:
+			_reading_scroll = _reading_max_scroll
+		var first := maxi(0, int(floor(_reading_scroll / line_h)))
+		var last := mini(lines.size(), int(ceil((_reading_scroll + vr.size.y) / line_h)) + 1)
+		for i in range(first, last):
+			var baseline := vr.position.y + 20.0 + float(i) * line_h - _reading_scroll
+			if baseline < vr.position.y + 4.0 or baseline > vr.end.y + 4.0:
+				continue
+			draw_string(serif_font, Vector2(vr.position.x, baseline), str(lines[i]), HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color(0.91, 0.87, 0.78, 0.96))
+		if _reading_max_scroll > 1.0:
+			var track_x := pr.end.x - 16.0
+			var track_y := vr.position.y + 4.0
+			var track_h := vr.size.y - 16.0
+			var thumb_h := maxf(36.0, track_h * vr.size.y / maxf(vr.size.y + _reading_max_scroll, 1.0))
+			var ratio := _reading_scroll / maxf(_reading_max_scroll, 1.0)
+			var thumb_y := track_y + (track_h - thumb_h) * ratio
+			draw_line(Vector2(track_x, track_y), Vector2(track_x, track_y + track_h), Color(0.62, 0.53, 0.38, 0.20), 2.0, true)
+			draw_line(Vector2(track_x, thumb_y), Vector2(track_x, thumb_y + thumb_h), Color(0.86, 0.72, 0.46, 0.72), 3.0, true)
+
+	# 底部
+	_dashed_line(x0, pr.end.x - 28.0, pr.end.y - 76.0, Color(0.72, 0.59, 0.37, 0.26))
+	var foot_txt := "AI 结合卦签所作解读 · 仅供参玩，事在人为"
+	var foot_col := Color(0.56, 0.53, 0.46, 0.88)
+	if is_loading:
+		foot_txt = "正在解卦…"
+		foot_col = Color(0.86, 0.76, 0.55, 0.9)
+	elif _interp_state == "error":
+		foot_txt = "解卦未成，可再试一次"
+		foot_col = Color(0.86, 0.52, 0.42, 0.9)
+	draw_string(sans_font, Vector2(x0, pr.end.y - 32.0), foot_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 10.5, foot_col)
+	var rb := _reading_regen_rect()
+	var can_press := not is_loading
+	_draw_round(
+		rb,
+		Color(0.36, 0.105, 0.085, 0.94) if can_press else Color(0.10, 0.10, 0.11, 0.72),
+		Color(0.86, 0.70, 0.42, 0.90) if can_press else Color(0.45, 0.40, 0.32, 0.50),
+		3, 1
+	)
+	_text_center(serif_font, "解卦中…" if is_loading else "重新解卦", rb.position.x + rb.size.x * 0.5, rb.position.y + 27.0, 15, Color(0.97, 0.87, 0.66, 0.98) if can_press else Color(0.58, 0.53, 0.44, 0.82))
+
+func _draw_dl_prompt() -> void:
+	draw_rect(Rect2(0, 0, W, H), Color(0.004, 0.006, 0.012, 0.82), true)
+	var g := _dl_prompt_geom()
+	var pr: Rect2 = g["panel"]
+	_draw_glow(pr.get_center(), pr.size.x * 0.65, Color(0.62, 0.48, 0.25, 0.12))
+	_draw_round(pr, Color(0.030, 0.039, 0.064, 0.992), Color(0.78, 0.63, 0.38, 0.62), 4, 1)
+	_corner_brackets(pr.grow(-6.0), Color(0.86, 0.72, 0.46, 0.48), 16.0)
+	var cx := pr.position.x + pr.size.x * 0.5
+	_text_center(sans_font, "解 卦 · 本 机 小 模 型", cx, pr.position.y + 38.0, 11, Color(0.70, 0.60, 0.43, 0.94))
+	_text_center(serif_font, "需 要 下 载 模 型", cx, pr.position.y + 84.0, 24, Color(0.95, 0.86, 0.67, 0.98))
+	var size_txt := LlmService.component_size_text()
+	if size_txt == "":
+		size_txt = "533 MB"
+	var model_name := LlmService.component_model_name()
+	if model_name == "":
+		model_name = "Qwen3.5-0.8B"
+	var body := "解卦由本机小模型 " + model_name + " 完成，模型还没有下载。\n\n需要先下载「宠物模块」（约 " + size_txt + "），只需下载一次，之后解卦与宠物对话都能离线使用；不下载不影响其他功能。"
+	var bx := pr.position.x + 34.0
+	var by := pr.position.y + 118.0
+	var body_lines := _wrap_lines(sans_font, body, 14, pr.size.x - 68.0)
+	for ln in body_lines:
+		draw_string(sans_font, Vector2(bx, by), str(ln), HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(0.86, 0.83, 0.76, 0.95))
+		by += 25.0
+	var go: Rect2 = g["go"]
+	var cancel: Rect2 = g["cancel"]
+	_draw_round(go, Color(0.36, 0.105, 0.085, 0.96), Color(0.88, 0.72, 0.44, 0.92), 3, 1)
+	_text_center(serif_font, "去 下 载", go.position.x + go.size.x * 0.5, go.position.y + 29.0, 16, Color(0.98, 0.89, 0.69, 0.98))
+	_draw_round(cancel, Color(0.08, 0.10, 0.14, 0.70), Color(0.55, 0.48, 0.35, 0.62), 3, 1)
+	_text_center(sans_font, "暂 不 解 卦", cancel.position.x + cancel.size.x * 0.5, cancel.position.y + 28.0, 14, Color(0.82, 0.76, 0.64, 0.95))
 
 func _draw_footer() -> void:
 	var text := "传统民俗文化 · 仅供参玩，不作决断依据"

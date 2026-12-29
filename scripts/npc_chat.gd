@@ -917,7 +917,8 @@ func _send_text(text: String) -> void:
 	_model_text = ""
 	_cry_emitted = false
 	# 上一轮还在生成就先停掉，按最新一条消息回复
-	if LlmService.is_busy():
+	# （若模型正被解卦等外部请求占用，不在这里静默取消，交给 start() 通知对方被抢占）
+	if LlmService.is_busy() and LlmService.busy_owner() == "":
 		LlmService.cancel()
 	_ai_token += 1
 	_ai_active = false

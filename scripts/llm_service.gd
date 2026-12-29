@@ -9,6 +9,10 @@ extends Node
 signal chunk(text: String)
 signal finished(text: String)
 signal failed(reason: String)
+## 带归属标记的请求通道：owner 非空（如 "divination"）时不发上面的旧信号，避免宠物的聊天/低语误收别家的输出
+signal task_chunk(owner: String, text: String)
+signal task_finished(owner: String, text: String)
+signal task_failed(owner: String, reason: String)
 signal component_changed()
 signal component_progress(done_bytes: int, total_bytes: int)
 signal component_finished(ok: bool, message: String)
@@ -42,6 +46,7 @@ var _user_model := COMPONENT_DIR + "/" + DEFAULT_MODEL_FILE
 var _model_name := DEFAULT_MODEL_NAME
 var _prompt_format := DEFAULT_PROMPT_FORMAT
 var _req_id := 0
+var _owner := ""
 var _last_error := ""
 var _prepared := false
 var _component_ready := false
@@ -130,6 +135,10 @@ func is_native_available() -> bool:
 
 func is_busy() -> bool:
 	return _busy
+
+## 当前占用模型的请求归属："" 为宠物/环境低语等旧请求，"divination" 为解卦
+func busy_owner() -> String:
+	return _owner if _busy else ""
 
 func component_size() -> int:
 	return _comp_total
@@ -350,13 +359,20 @@ func cancel_component_download() -> void:
 ## 开始一轮生成；返回是否成功启动（同一时间只保留最新请求）
 ## max_tokens <= 0（UNLIMITED_TOKENS）表示不限制输出长度，直到模型自然结束（EOG）或上下文写满；
 ## 不设回复时间上限，一直等到 finished / failed 信号
-func start(prompt: String, max_tokens: int = 40, temp: float = 0.7, top_p: float = 0.9, top_k: int = 40, repeat_penalty: float = 1.25) -> bool:
-	cancel()
+## owner 留空是旧的宠物/低语请求；传入自定义归属（如 "divination"）时改走 task_* 信号
+func start(prompt: String, max_tokens: int = 40, temp: float = 0.7, top_p: float = 0.9, top_k: int = 40, repeat_penalty: float = 1.25, owner: String = "") -> bool:
+	if _busy:
+		# 新请求抢占：先明确通知上一家（否则宠物聊天会一直停在“正在想…”）
+		var old_owner := _owner
+		cancel()
+		_emit_failed(old_owner, "被新的请求打断")
 	_prepare_model()
+	_owner = owner
 	if not _component_ready or _model_path == "" or not FileAccess.file_exists(_model_path):
 		_last_error = "宠物模块未下载"
 		_log("无法开始生成：" + _last_error)
-		failed.emit(_last_error)
+		_emit_failed(owner, _last_error)
+		_owner = ""
 		return false
 	_req_id += 1
 	_acc = ""
@@ -365,19 +381,47 @@ func start(prompt: String, max_tokens: int = 40, temp: float = 0.7, top_p: float
 	if _native == null:
 		_last_error = "当前平台没有原生模型扩展"
 		_log("无法开始生成：" + _last_error)
-		failed.emit(_last_error)
+		_emit_failed(owner, _last_error)
+		_owner = ""
 		return false
 	if not bool(_native.is_loaded()):
 		var t0 := Time.get_ticks_msec()
 		if not bool(_native.load_model(_model_path, N_CTX, N_THREADS)):
 			_last_error = str(_native.last_error())
 			_log("加载模型失败：" + _last_error)
-			failed.emit(_last_error)
+			_emit_failed(owner, _last_error)
+			_owner = ""
 			return false
 		_log("模型加载成功，用时 %d ms，路径 %s" % [Time.get_ticks_msec() - t0, _model_path])
 	_native.generate(prompt, max_tokens, temp, top_p, top_k, repeat_penalty)
 	_busy = true
 	return true
+
+func _emit_failed(owner: String, reason: String) -> void:
+	if owner == "":
+		failed.emit(reason)
+	else:
+		task_failed.emit(owner, reason)
+
+func _emit_chunk(owner: String, text: String) -> void:
+	if owner == "":
+		chunk.emit(text)
+	else:
+		task_chunk.emit(owner, text)
+
+func _emit_finished(owner: String, text: String) -> void:
+	if owner == "":
+		finished.emit(text)
+	else:
+		task_finished.emit(owner, text)
+
+## 仅当模型正被指定归属占用时取消（不额外发信号）；返回是否取消了请求
+func cancel_if_owner(owner: String) -> bool:
+	if _busy and _owner == owner:
+		cancel()
+		_owner = ""
+		return true
+	return false
 
 func cancel() -> void:
 	_req_id += 1
@@ -406,9 +450,10 @@ func _process(_dt: float) -> void:
 		if part == "":
 			break
 		got_text += part
+	var owner := _owner
 	if got_text != "":
 		_acc += got_text
-		chunk.emit(got_text)
+		_emit_chunk(owner, got_text)
 	if not bool(_native.is_busy()):
 		# 生成线程可能在上面 poll 与 is_busy 之间刚吐出最后一段：排空一次再结束，
 		# 避免最后一段（或整条短回复）丢掉、finished 收到空串导致这一轮没有记录
@@ -420,16 +465,17 @@ func _process(_dt: float) -> void:
 			tail += rest
 		if tail != "":
 			_acc += tail
-			chunk.emit(tail)
+			_emit_chunk(owner, tail)
 		var err: String = str(_native.last_error())
 		_busy = false
+		_owner = ""
 		if err != "" and _acc == "":
 			_last_error = err
 			_log("推理失败：" + err)
-			failed.emit(err)
+			_emit_failed(owner, err)
 		else:
 			_log("推理完成：%d 字，用时 %d ms" % [_acc.length(), int(_native.last_elapsed_ms())])
-			finished.emit(_acc)
+			_emit_finished(owner, _acc)
 
 func _exit_tree() -> void:
 	cancel_component_download()
