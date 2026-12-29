@@ -75,6 +75,7 @@ var LIST_H := 760.0
 const DRAG_THRESH := 8.0
 const TAP_MS := 500
 const FAV_CHIP := Rect2(44.0, 42.0, 190.0, 42.0)
+const DOC_CHIP := Rect2(244.0, 42.0, 128.0, 42.0)
 
 var sel := 0
 var scroll := 0.0
@@ -90,6 +91,8 @@ var _track_style: StyleBoxFlat
 var _thumb_style: StyleBoxFlat
 var _fav_chip_style: StyleBoxFlat
 var _fav_chip_act_style: StyleBoxFlat
+var _doc_chip_style: StyleBoxFlat
+var _doc_chip_act_style: StyleBoxFlat
 var anim_t := 0.0
 var list_view: Control
 var _hover := -1
@@ -111,6 +114,7 @@ var _last_click_pos := Vector2.ZERO
 var _entered := false
 
 var overlay: Control
+var guide: Control
 var dl: Node
 var _dl_token := 0
 var _dl_selected := false
@@ -177,7 +181,22 @@ func _ready() -> void:
 	dl.progress.connect(_on_dl_progress)
 	dl.finished.connect(_on_dl_finished)
 
-	# 调试截图：-- --save:menu.png（可选 --sel:1、--scroll:40、--fav-only、--fav-idx:0）
+	# 主页使用说明文档（全屏阅读层）：点左上角「使用说明」打开
+	guide = Control.new()
+	guide.name = "GuideOverlay"
+	guide.set_script(load("res://scripts/guide_overlay.gd"))
+	guide.position = Vector2.ZERO
+	guide.size = Vector2(W, H)
+	guide.visible = false
+	guide.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(guide)
+	for a in OS.get_cmdline_user_args():
+		if a == "--guide-open":
+			_open_guide()
+		elif a == "--guide-click":
+			_debug_click_doc_chip()
+
+	# 调试截图：-- --save:menu.png（可选 --sel:1、--scroll:40、--fav-only、--fav-idx:0、--guide-open）
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--sel:") and not items.is_empty():
 			sel = clampi(int(a.split(":")[1]), 0, items.size() - 1)
@@ -282,6 +301,18 @@ func _build_ambient() -> void:
 	_fav_chip_act_style.set_border_width_all(1)
 	_fav_chip_act_style.set_corner_radius_all(20)
 	_fav_chip_act_style.anti_aliasing = true
+	_doc_chip_style = StyleBoxFlat.new()
+	_doc_chip_style.bg_color = Color(0.085, 0.115, 0.17, 0.72)
+	_doc_chip_style.border_color = Color(0.86, 0.80, 0.66, 0.26)
+	_doc_chip_style.set_border_width_all(1)
+	_doc_chip_style.set_corner_radius_all(21)
+	_doc_chip_style.anti_aliasing = true
+	_doc_chip_act_style = StyleBoxFlat.new()
+	_doc_chip_act_style.bg_color = Color(0.19, 0.17, 0.125, 0.90)
+	_doc_chip_act_style.border_color = Color(0.97, 0.84, 0.60, 0.72)
+	_doc_chip_act_style.set_border_width_all(1)
+	_doc_chip_act_style.set_corner_radius_all(21)
+	_doc_chip_act_style.anti_aliasing = true
 
 func _process(dt: float) -> void:
 	anim_t += dt
@@ -409,6 +440,29 @@ func _sync() -> void:
 	list_view.queue_redraw()
 	queue_redraw()
 
+func _open_guide() -> void:
+	if guide == null:
+		return
+	_vscroll = 0.0
+	_pressed = false
+	_kind = ""
+	if guide.has_method("open"):
+		guide.call("open")
+
+func _debug_click_doc_chip() -> void:
+	await get_tree().create_timer(0.25).timeout
+	var c := DOC_CHIP.get_center()
+	for pressed in [true, false]:
+		var ev := InputEventMouseButton.new()
+		ev.button_index = MOUSE_BUTTON_LEFT
+		ev.pressed = pressed
+		ev.position = c
+		ev.global_position = c
+		get_viewport().push_input(ev, true)
+		await get_tree().process_frame
+	await get_tree().create_timer(0.35).timeout
+	print("[guide] chip_click opened=", guide != null and guide.visible)
+
 func _go() -> void:
 	if _entered or _dl_selected or items.is_empty() or sel < 0 or sel >= items.size():
 		return
@@ -528,7 +582,10 @@ func _begin(kind: String, pos: Vector2, idx: int) -> void:
 	_press_scroll = scroll
 	_vscroll = 0.0
 	_last_move_msec = Time.get_ticks_msec()
-	# 顶部「收藏夹」筛选按钮与卡片右侧星标：按下时记录专属手势，松手时切换，不会进入场景
+	# 顶部「收藏夹」筛选按钮、卡片右侧星标、使用说明入口：按下时记录专属手势，松手时切换，不会进入场景
+	if DOC_CHIP.has_point(pos):
+		_kind = "docchip"
+		return
 	if FAV_CHIP.has_point(pos):
 		_kind = "favchip"
 		return
@@ -563,6 +620,12 @@ func _end(pos: Vector2) -> void:
 	if _drag:
 		_drag = false
 		_kind = ""
+		return
+	if _kind == "docchip":
+		_kind = ""
+		_last_click_msec = -1000000
+		if DOC_CHIP.has_point(pos):
+			_open_guide()
 		return
 	if _kind == "favchip":
 		_kind = ""
@@ -603,6 +666,13 @@ func _mouse_from_touch() -> bool:
 	return DisplayServer.is_touchscreen_available()
 
 func _input(event: InputEvent) -> void:
+	# 使用说明打开时，菜单不响应任何输入（滑动/关闭由说明层自己处理）
+	if guide != null and guide.visible:
+		if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+			if guide.has_method("close"):
+				guide.call("close")
+			get_viewport().set_input_as_handled()
+		return
 	# 下载遮罩显示时，输入都交给遮罩处理，菜单本身不响应
 	if overlay != null and overlay.visible:
 		_overlay_input(event)
@@ -635,7 +705,7 @@ func _input(event: InputEvent) -> void:
 			if not _pressed:
 				_begin("touch", event.position, event.index)
 		else:
-			if _pressed and _kind in ["touch", "favchip", "favstar"] and event.index == _touch_index:
+			if _pressed and _kind in ["touch", "favchip", "favstar", "docchip"] and event.index == _touch_index:
 				_end(event.position)
 	elif event is InputEventScreenDrag:
 		if _pressed and _kind == "touch" and event.index == _touch_index:
@@ -651,7 +721,7 @@ func _input(event: InputEvent) -> void:
 			if event.pressed:
 				_vscroll = 0.0
 				if event.double_click:
-					if FAV_CHIP.has_point(event.position) or _star_at(event.position) >= 0:
+					if FAV_CHIP.has_point(event.position) or DOC_CHIP.has_point(event.position) or _star_at(event.position) >= 0:
 						if not _pressed:
 							_begin("mouse", event.position, -1)
 						return
@@ -664,12 +734,12 @@ func _input(event: InputEvent) -> void:
 				if not _pressed:
 					_begin("mouse", event.position, -1)
 			else:
-				if _pressed and _kind in ["mouse", "favchip", "favstar"]:
+				if _pressed and _kind in ["mouse", "favchip", "favstar", "docchip"]:
 					_end(event.position)
 	elif event is InputEventMouseMotion:
 		if _mouse_from_touch():
 			return
-		if _pressed and _kind in ["mouse", "favchip", "favstar"]:
+		if _pressed and _kind in ["mouse", "favchip", "favstar", "docchip"]:
 			if (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
 				_move(event.position)
 		else:
@@ -790,6 +860,22 @@ func _draw_fav_chip(rv: float) -> void:
 	draw_string(font, Vector2(r.position.x + (r.size.x - lw) * 0.5, r.position.y + 27.0), label,
 		HORIZONTAL_ALIGNMENT_LEFT, -1, fs, col)
 
+func _draw_doc_chip(rv: float) -> void:
+	var sb: StyleBoxFlat = _doc_chip_act_style if (_pressed and _kind == "docchip") else _doc_chip_style
+	var r := DOC_CHIP
+	var bg := sb.bg_color
+	var bd := sb.border_color
+	sb.bg_color = Color(bg.r, bg.g, bg.b, bg.a * rv)
+	sb.border_color = Color(bd.r, bd.g, bd.b, bd.a * rv)
+	draw_style_box(sb, r)
+	sb.bg_color = bg
+	sb.border_color = bd
+	var label := "？ 使用说明"
+	var fs := 15
+	var lw := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+	draw_string(font, Vector2(r.position.x + (r.size.x - lw) * 0.5, r.position.y + 27.0), label,
+		HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color(0.92, 0.86, 0.73, 0.94 * rv))
+
 func _draw() -> void:
 	var rv := clampf(anim_t / 0.9, 0.0, 1.0)
 	rv = rv * rv * (3.0 - 2.0 * rv)
@@ -805,6 +891,7 @@ func _draw() -> void:
 	_draw_fireflies(rv, t)
 	_draw_title(rv, t)
 	_draw_fav_chip(rv)
+	_draw_doc_chip(rv)
 
 	if items.is_empty():
 		var e1 := "收藏夹还是空的"
